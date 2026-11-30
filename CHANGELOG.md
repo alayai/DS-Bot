@@ -4,6 +4,16 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-11-30
+
+### Added
+
+- **Image models**: a direct `gpt-image` model uses the Images API, saves the PNG beside the chat, and shows that file in the reply.
+
+### Fixed
+
+- **BotHub commands**: each command read and write reloads the ledger from disk, so a write from another host is not missed.
+
 ## [0.3.11] - 2026-11-27
 
 ### Added
