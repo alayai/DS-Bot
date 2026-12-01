@@ -345,6 +345,29 @@ test('imageModelPrompt keeps user and assistant text and skips tool output', () 
   assert.equal(prompt, '你是平面设计师\n\n用户：画一个红圆\n\n助手：上一稿')
 })
 
+test('imageModelPrompt leaves out the harness manual and session notes', () => {
+  const prompt = imageModelPrompt({
+    system: 'S'.repeat(40_000),
+    messages: [
+      { role: 'user', content: '<system-reminder>\nskills\n</system-reminder>' },
+      { role: 'user', content: 'Time sampled while preparing turn 1, step 1: now' },
+      { role: 'user', content: '画一个红圆' },
+    ],
+  })
+  assert.equal(prompt, '用户：画一个红圆')
+})
+
+test('imageModelPrompt keeps the latest text inside the Images API character limit', () => {
+  const prompt = imageModelPrompt({
+    messages: [
+      { role: 'user', content: 'A'.repeat(40_000) },
+      { role: 'user', content: '画一个红圆' },
+    ],
+  })
+  assert.equal(prompt.length <= 32_000, true)
+  assert.equal(prompt.endsWith('用户：画一个红圆'), true)
+})
+
 test('imageReplyText points markdown at a local file', () => {
   assert.equal(
     imageReplyText('完成', 'C:\\My Project (#1)\\bot\\generated-images\\a.png'),
@@ -384,6 +407,28 @@ test('image turns post to the default or overridden Images endpoint and save its
   }
   assert.deepEqual(urls, ['https://default.invalid/v1/images/generations', 'https://custom.invalid/v1/images/generations'])
   for (const name of await readdir(join(home, 'generated-images'))) assert.deepEqual(await readFile(join(home, 'generated-images', name)), Buffer.from(png, 'base64'))
+})
+
+test('image turns save a URL, a data URL, raw bytes, or a streamed image', async t => {
+  const { run } = await imageTurn(t)
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF5kAAAAASUVORK5CYII='
+  const bytes = Buffer.from(png, 'base64')
+  const fetch = t.mock.method(globalThis, 'fetch', async (url) => {
+    if (String(url) === 'https://cdn.example/tree.png') return new Response(bytes, { headers: { 'content-type': 'image/png' } })
+    return Response.json({ data: [{ url: 'https://cdn.example/tree.png', revised_prompt: 'a tree' }] })
+  })
+  const linked = await run()
+  assert.equal(linked.at(-1).reason.kind, 'stop')
+  assert.match(linked.find(chunk => chunk.type === 'text-delta').text, /a tree/)
+  fetch.mock.mockImplementationOnce(async () => Response.json({ data: [{ url: `data:image/png;base64,${png}` }] }))
+  assert.equal((await run()).at(-1).reason.kind, 'stop')
+  fetch.mock.mockImplementationOnce(async () => new Response(bytes, { headers: { 'content-type': 'image/png' } }))
+  assert.equal((await run()).at(-1).reason.kind, 'stop')
+  fetch.mock.mockImplementationOnce(async () => new Response(
+    `event: image_generation.completed\ndata: ${JSON.stringify({ b64_json: png })}\n\n`,
+    { headers: { 'content-type': 'text/event-stream' } },
+  ))
+  assert.equal((await run()).at(-1).reason.kind, 'stop')
 })
 
 test('image turns distinguish user cancellation, timeout and provider failure', async t => {

@@ -1402,6 +1402,33 @@ test('LoopbackMcp answers JSON-RPC notifications with 202 and an empty body', as
   }
 })
 
+// stopTurn ends the SSE stream and then resolves the same tools/call promise.
+// The second completion used to write after end and kill the desktop host.
+test('LoopbackMcp ignores a second tools/call completion after the stream ended', async (t) => {
+  let resolveCall
+  const mcp = new LoopbackMcp(() => [], () => new Promise((resolve) => { resolveCall = resolve }))
+  await mcp.listen()
+  t.after(() => mcp.close())
+  const pending = fetch(mcp.url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${mcp.token}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'message_bot', arguments: {} } }),
+  })
+  const started = Date.now()
+  while (typeof resolveCall !== 'function') {
+    if (Date.now() - started > 2000) throw new Error('tools/call was not delivered')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  mcp.failAll(new Error('the turn stopped'))
+  resolveCall({ text: 'late result', isError: true })
+  const res = await pending
+  assert.equal(res.status, 200)
+  const body = await res.text()
+  assert.match(body, /the turn stopped/)
+  assert.doesNotMatch(body, /late result/)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+})
+
 test('acp exposes per-model thought_level efforts, maps Antigravity presets, and switches/restores them per turn', async (t) => {
   let currentPreset = 'workspace-write'
   const adapter = makeAdapter({ acpArgs: ['--agy-modes', '--thought-levels'], preset: () => currentPreset })

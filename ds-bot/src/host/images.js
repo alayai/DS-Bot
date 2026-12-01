@@ -11,11 +11,21 @@ import { assembleLlmStream } from './models.js'
 import { splitRef } from './text.js'
 
 const IMAGE_MODEL = /^gpt-image(?:-|$)/i
+// GPT Image rejects a prompt over 32,000 characters with a generic HTTP 400.
+const IMAGE_PROMPT_MAX = 32_000
+// A high-quality image often takes longer than two minutes.
+const IMAGE_TIMEOUT_MS = 300_000
+const IMAGE_BYTES_MAX = 30 * 1024 * 1024
+
+// Session notes the harness inserts as user text. They are not a picture description,
+// and the skills catalog alone is long enough to crowd out the user's request.
+function harnessAside(text) {
+  return text.startsWith('<system-reminder>') || text.startsWith('Time sampled while preparing')
+}
 
 /** Prompt text for an image model. Chat history stays text; image bytes are not replayed. */
 export function imageModelPrompt(options) {
   const parts = []
-  if (typeof options?.system === 'string' && options.system.trim() !== '') parts.push(options.system.trim())
   for (const message of options?.messages ?? []) {
     if (message?.role === 'tool') continue
     const content = message?.content
@@ -27,11 +37,19 @@ export function imageModelPrompt(options) {
       }
     }
     const text = texts.join('\n').trim()
-    if (text === '') continue
+    if (text === '' || (message.role === 'user' && harnessAside(text))) continue
     const speaker = message.role === 'assistant' ? '助手' : message.role === 'user' ? '用户' : message.role
     parts.push(`${speaker}：${text}`)
   }
-  return parts.join('\n\n').trim()
+  let prompt = parts.join('\n\n').trim()
+  const system = typeof options?.system === 'string' ? options.system.trim() : ''
+  // The harness system prompt is the whole agent manual, past the Images API limit.
+  // A short persona still fits and stays in front of the conversation.
+  if (system !== '' && system.length + (prompt === '' ? 0 : prompt.length + 2) <= IMAGE_PROMPT_MAX) {
+    prompt = prompt === '' ? system : `${system}\n\n${prompt}`
+  }
+  if (prompt.length > IMAGE_PROMPT_MAX) prompt = prompt.slice(-IMAGE_PROMPT_MAX).trim()
+  return prompt
 }
 
 /** Assistant text that the chat can render as a local image. */
@@ -41,6 +59,99 @@ export function imageReplyText(caption, filePath) {
   if (typeof caption === 'string' && caption.trim() !== '') lines.push(caption.trim())
   lines.push(`![Image](<${shown}>)`)
   return lines.join('\n\n')
+}
+
+function imageExtension(bytes) {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'jpg'
+  if (bytes.length >= 6 && (bytes.toString('ascii', 0, 6) === 'GIF87a' || bytes.toString('ascii', 0, 6) === 'GIF89a')) return 'gif'
+  if (bytes.length >= 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') return 'webp'
+  return undefined
+}
+
+// A gateway may put the picture in b64_json, in a URL, or in a data URL. Official
+// GPT Image uses base64; several OpenAI-compatible relays return a link instead.
+function imageString(value) {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  if (text === '') return undefined
+  const data = /^data:(?:image\/[a-z0-9.+-]+)?;base64,([a-z0-9+/=\s]+)$/i.exec(text)
+  if (data) return { base64: data[1].replace(/\s+/g, '') }
+  if (/^https?:\/\//i.test(text)) return { url: text }
+  const markdown = /!\[[^\]]*\]\((https?:\/\/[^)\s]+|data:image\/[^)\s]+)\)/i.exec(text)
+  if (markdown) return imageString(markdown[1])
+  return undefined
+}
+
+function imageItem(item) {
+  if (typeof item === 'string') return imageString(item)
+  if (!item || typeof item !== 'object') return undefined
+  const caption = typeof item.revised_prompt === 'string' ? item.revised_prompt : undefined
+  for (const key of ['b64_json', 'b64', 'base64']) {
+    if (typeof item[key] !== 'string' || item[key].trim() === '') continue
+    const packed = imageString(item[key])
+    if (packed?.url) return { ...packed, caption }
+    const base64 = (packed?.base64 ?? item[key]).replace(/\s+/g, '')
+    if (base64 !== '') return { base64, caption }
+  }
+  for (const key of ['url', 'image']) {
+    const found = imageString(typeof item[key] === 'string' ? item[key] : item[key]?.url)
+    if (found) return { ...found, caption }
+  }
+  const part = imageString(item.image_url?.url ?? (typeof item.image_url === 'string' ? item.image_url : undefined))
+  if (part) return { ...part, caption }
+  return undefined
+}
+
+function imagesFromPayload(payload) {
+  const found = []
+  const add = item => {
+    const image = imageItem(item)
+    if (image) found.push(image)
+  }
+  if (!payload || typeof payload !== 'object') return found
+  for (const key of ['data', 'images', 'output']) {
+    if (Array.isArray(payload[key])) payload[key].forEach(add)
+  }
+  if (found.length === 0) add(payload)
+  if (found.length > 0) return found
+  const content = payload.choices?.[0]?.message?.content
+  if (typeof content === 'string') add(content)
+  else if (Array.isArray(content)) content.forEach(add)
+  return found
+}
+
+function parseImageBody(text, contentType) {
+  const trimmed = text.trim()
+  if (trimmed === '') return undefined
+  try { return JSON.parse(trimmed) } catch { /* a relay may stream the image event */ }
+  if (!/event-stream/i.test(contentType) && !trimmed.startsWith('data:') && !trimmed.startsWith('event:')) return undefined
+  let last
+  for (const block of trimmed.split(/\n\n+/)) {
+    const data = block.split(/\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
+    if (data === '' || data === '[DONE]') continue
+    try {
+      const payload = JSON.parse(data)
+      if (imagesFromPayload(payload).length > 0) last = payload
+    } catch { /* ignore a non-image event */ }
+  }
+  return last
+}
+
+async function downloadImage(url, { baseURL, key, signal }) {
+  let target
+  try { target = new URL(url) } catch { throw new Error('Image API returned no image') }
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') throw new Error('Image API returned no image')
+  let origin
+  try { origin = new URL(baseURL) } catch { origin = undefined }
+  const headers = origin && origin.host === target.host && key ? { Authorization: `Bearer ${key}` } : {}
+  const response = await fetch(target.href, { signal, headers, redirect: 'follow' })
+  if (!response.ok) throw Object.assign(new Error(`Image download failed (${response.status})`), { status: response.status })
+  const length = Number(response.headers.get('content-length'))
+  if (Number.isFinite(length) && length > IMAGE_BYTES_MAX) throw new Error('Image API response is too large')
+  const bytes = Buffer.from(await response.arrayBuffer())
+  if (bytes.length === 0 || bytes.length > IMAGE_BYTES_MAX || imageExtension(bytes) === undefined) throw new Error('Image API returned no image')
+  return bytes
 }
 
 export function offloadTargets(session, beforeSeq) {
@@ -295,7 +406,7 @@ export function install(rt) {
     if (!IMAGE_MODEL.test(options.model ?? '') || options.sessionId === undefined || options.purpose !== undefined || rt.ownRequest(options)) return next()
     return (async function* imageModelTurn() {
       const empty = { inputTokens: 0, outputTokens: 0 }
-      const timeout = AbortSignal.timeout(120000)
+      const timeout = AbortSignal.timeout(IMAGE_TIMEOUT_MS)
       const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
       try {
         signal.throwIfAborted()
@@ -315,25 +426,50 @@ export function install(rt) {
           body: JSON.stringify({ model: options.model, prompt, output_format: 'png' }),
           signal,
         })
-        const raw = await response.text()
-        let payload
-        try { payload = JSON.parse(raw) } catch { payload = undefined }
         if (!response.ok) {
+          const raw = await response.text()
+          let payload
+          try { payload = JSON.parse(raw) } catch { payload = undefined }
           const message = payload?.error?.message ?? payload?.message ?? raw.slice(0, 300)
           throw Object.assign(new Error(String(message).replaceAll(key, '<redacted>')), { status: response.status })
         }
-        const image = payload?.data?.[0]
-        const encoded = image?.b64_json
-        if (typeof encoded !== 'string' || !encoded.length) throw new Error('Image API returned no image')
+        const declared = Number(response.headers.get('content-length'))
+        if (Number.isFinite(declared) && declared > IMAGE_BYTES_MAX) throw new Error('Image API response is too large')
+        const body = Buffer.from(await response.arrayBuffer())
+        if (body.length > IMAGE_BYTES_MAX) throw new Error('Image API response is too large')
+        const contentType = response.headers.get('content-type') ?? ''
+        let pictures
+        let usage = {}
+        // Some relays answer with the image bytes, or with a URL, instead of b64_json.
+        if (imageExtension(body) && !/json|event-stream/i.test(contentType)) {
+          pictures = [{ bytes: body }]
+        } else {
+          const payload = parseImageBody(body.toString('utf8'), contentType)
+          usage = payload?.usage ?? {}
+          const found = imagesFromPayload(payload)
+          if (found.length === 0) throw new Error('Image API returned no image')
+          pictures = []
+          for (const item of found) {
+            const bytes = item.base64 ? Buffer.from(item.base64, 'base64') : await downloadImage(item.url, { baseURL, key, signal })
+            if (bytes.length === 0) continue
+            pictures.push({ bytes, caption: item.caption })
+          }
+          if (pictures.length === 0) throw new Error('Image API returned no image')
+        }
         signal.throwIfAborted()
         const session = ctx.sessions?.get?.(options.sessionId)
         const cwd = session?.header?.cwd
         const dir = typeof cwd === 'string' && cwd !== '' ? join(cwd, 'generated-images') : join(home, 'generated-images')
-        const file = join(dir, `${randomUUID()}.png`)
         await mkdir(dir, { recursive: true })
-        await writeFile(file, Buffer.from(encoded, 'base64'), { signal })
-        const text = imageReplyText(image.revised_prompt, file)
-        const usage = payload?.usage ?? {}
+        const files = []
+        let caption
+        for (const picture of pictures) {
+          if (caption === undefined && picture.caption) caption = picture.caption
+          const file = join(dir, `${randomUUID()}.${imageExtension(picture.bytes) ?? 'png'}`)
+          await writeFile(file, picture.bytes, { signal })
+          files.push(file)
+        }
+        const text = [caption, ...files.map(file => imageReplyText('', file))].filter(line => typeof line === 'string' && line.trim() !== '').join('\n\n')
         const cached = usage.input_tokens_details?.cached_tokens ?? 0
         const inputTokens = Math.max(0, (usage.input_tokens ?? 0) - cached)
         const outputTokens = usage.output_tokens ?? 0

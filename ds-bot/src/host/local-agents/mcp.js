@@ -35,10 +35,18 @@ export class LoopbackMcp {
     this.tools = tools
     this.onCall = onCall
     this.calls = new Map()
-    this.server = createServer((request, response) => void this.serve(request, response).catch(() => {
-      if (!response.headersSent) response.writeHead(500)
-      response.end()
-    }))
+    this.server = createServer((request, response) => {
+      // write-after-end is delivered on the next tick as an 'error' event. With
+      // no listener it becomes an uncaught exception and the desktop host exits.
+      response.on('error', () => {})
+      void this.serve(request, response).catch(() => {
+        if (response.writableEnded || response.destroyed) return
+        try {
+          if (!response.headersSent) response.writeHead(500)
+          response.end()
+        } catch { /* the client may already be gone */ }
+      })
+    })
     this.url = undefined
   }
 
@@ -101,29 +109,42 @@ export class LoopbackMcp {
 
   // tools/call answers on an SSE stream: progress notifications keep the agent
   // patient while DSH runs the call, then the result arrives on the same stream.
+  // stopTurn settles the stream and then resolves the same call's promise, so
+  // completion must be idempotent. A second write hits a finished response, and
+  // Node emits ERR_STREAM_WRITE_AFTER_END on the next tick — past try/catch.
   serveCall({ id, params }, response) {
     const callId = `mcp-${randomUUID()}`
     const progressToken = params?._meta?.progressToken ?? callId
     response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
-    const send = (value) => { try { response.write(`data: ${JSON.stringify(value)}\n\n`) } catch {} }
+    let finished = false
+    let timer
+    const write = (value) => {
+      if (response.writableEnded || response.destroyed) return
+      try { response.write(`data: ${JSON.stringify(value)}\n\n`) } catch {}
+    }
+    const stop = () => {
+      if (finished) return false
+      finished = true
+      clearInterval(timer)
+      this.calls.delete(callId)
+      return true
+    }
+    const finish = (result) => {
+      if (!stop()) return
+      write({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: result.text }], isError: result.isError === true } })
+      if (response.writableEnded || response.destroyed) return
+      try { response.end() } catch {}
+    }
+    response.on('close', () => { stop() })
     const entry = {
       progress: 0,
-      settle: (result) => {
-        clearInterval(timer)
-        this.calls.delete(callId)
-        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: result.text }], isError: result.isError === true } })
-        response.end()
-      },
-      cancel: () => {
-        clearInterval(timer)
-        this.calls.delete(callId)
-        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'the call was cancelled' }], isError: true } })
-        response.end()
-      },
+      settle: finish,
+      cancel: () => finish({ isError: true, text: 'the call was cancelled' }),
     }
-    const timer = setInterval(() => {
+    timer = setInterval(() => {
+      if (finished || response.writableEnded || response.destroyed) { stop(); return }
       entry.progress += 1
-      send({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress: entry.progress * KEEPALIVE_MS, message: 'waiting for the tool result' } })
+      write({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress: entry.progress * KEEPALIVE_MS, message: 'waiting for the tool result' } })
     }, KEEPALIVE_MS)
     timer.unref?.()
     this.calls.set(callId, entry)
