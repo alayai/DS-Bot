@@ -405,6 +405,12 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (sessionId === undefined) throw new LlmError('a local agent request needs a session', 'INVALID_REQUEST')
     const preset = this.deps.presetFor(sessionId)
     const live = await this.liveFor(options, preset)
+    // A side request such as a timeline report shares this CLI. Writing it
+    // while a turn is waiting (a permission card, a tool call) makes Claude
+    // cancel that tool and end the user's turn with an empty failure.
+    if (options.purpose !== undefined && (live.state !== 'idle' || live.pending.size > 0)) {
+      throw new LlmError('the local agent is in the middle of a turn', 'LOCAL_AGENT_BUSY')
+    }
 
     // What the request carries past the last handed message. When the marker is
     // gone the CLI session is stale or new: it gets a replay instead of a delta.

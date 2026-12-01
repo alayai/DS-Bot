@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -838,6 +838,32 @@ test('claude: print mode asks DS Bot for permission and lets team tools through'
   assert.equal(args[args.indexOf('--allowedTools') + 1], 'mcp__dsbot')
 })
 
+// Windows CreateProcess stops at 32767 characters and Node reports that as
+// `spawn ENAMETOOLONG` (LOCAL_AGENT_EXIT). The team instructions are a file.
+test('claude: a long team prompt is a file, so Windows can still spawn the CLI', async (t) => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  const prompt = `Team rules:\n${'Be precise. '.repeat(4_000)}`.trim()
+  assert.ok(prompt.length > 32_767)
+  const out = await collect(adapter.stream(options('s1', [system('sys', prompt), user('m1', 'hello')], { provider: 'local-claude-code' })))
+  assert.equal(out.finish.kind, 'stop')
+  const session = adapter.engines.get('local-claude-code').sessions.get('s1')
+  const args = session.child.spawnargs
+  assert.equal(args.includes('--append-system-prompt'), false)
+  const file = args[args.indexOf('--append-system-prompt-file') + 1]
+  assert.equal(readFileSync(file, 'utf8'), prompt)
+  const line = args.map(arg => arg.includes(' ') ? `"${arg}"` : arg).join(' ')
+  assert.ok(line.length < 32_767, `command line is ${line.length} characters`)
+  const child = session.child
+  const exited = new Promise((resolve) => {
+    if (child.exitCode !== null) resolve()
+    else child.once('exit', resolve)
+  })
+  session.kill()
+  await exited
+  assert.equal(existsSync(file), false)
+})
+
 // A CLI that exits before init leaves a dead bridge: the retry must start a
 // new process instead of writing into the one that is gone.
 test('claude: a retry after a pre-init exit starts a new CLI', async (t) => {
@@ -1580,6 +1606,24 @@ test('ClaudeEngine can_use_tool deny sends required message string (#1539)', asy
     toolResult('m2', ask.calls[0].id, JSON.stringify({ decision: 'deny' })),
   ], { provider: 'local-claude-code' })))
   assert.equal(denied.text, 'perm:{"behavior":"deny","message":"The user denied this action."}')
+})
+
+// A timeline report is another llm stream on the same CLI. Sending it while a
+// permission card is open interrupts the tool Claude asked to run.
+test('claude: a side request waits instead of interrupting an open permission', async (t) => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  const ask = await collect(adapter.stream(options('c1', [user('m1', 'ask-claude-perm')], { provider: 'local-claude-code' })))
+  assert.equal(ask.calls[0]?.name, 'approve_agent_action')
+  await assert.rejects(
+    collect(adapter.stream(options('c1', [user('side', 'Write a Timeline report')], { provider: 'local-claude-code', purpose: 'timeline-report' }))),
+    error => error.code === 'LOCAL_AGENT_BUSY',
+  )
+  const allowed = await collect(adapter.stream(options('c1', [
+    user('m1', 'ask-claude-perm'),
+    toolResult('m2', ask.calls[0].id, JSON.stringify({ decision: 'allow' })),
+  ], { provider: 'local-claude-code' })))
+  assert.match(allowed.text, /"behavior":"allow"/)
 })
 
 

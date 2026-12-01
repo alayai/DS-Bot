@@ -1,6 +1,9 @@
 // The Claude Code engine: one process per session, stream-json both ways.
 // stdin takes user/control JSON messages; stdout streams the assistant's
 // events until a `result` ends the turn.
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { cleanEnv, findEngineExecutable, spawnAgent } from './discover.js'
 import { lineSplitter } from './lines.js'
 
@@ -86,6 +89,14 @@ class ClaudeSession {
     try { this.child?.stdin.write(`${JSON.stringify(message)}\n`) } catch { this.dead = true }
   }
 
+  // The prompt file outlives spawn only: Claude Code reads it while starting.
+  releasePrompt() {
+    const path = this.systemPromptPath
+    if (path === undefined) return
+    this.systemPromptPath = undefined
+    try { rmSync(dirname(path), { recursive: true, force: true }) } catch { /* already gone */ }
+  }
+
   async start({ cwd, resumeId, system, mode, mcp, model }) {
     if (this.child !== undefined) return this
     const bin = findEngineExecutable(this.engine.engine, name => this.engine.findExecutable(name))
@@ -95,7 +106,20 @@ class ClaudeSession {
     // CLI starts an interactive session and never speaks this protocol.
     const args = [...(this.engine.engine.args ?? []), '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
     if (resumeId !== undefined) args.push('--resume', resumeId)
-    if (system !== undefined) args.push('--append-system-prompt', system)
+    // Windows CreateProcess refuses a command line past 32767 characters with
+    // `spawn ENAMETOOLONG`. A Bot's team instructions are often longer than
+    // that, so they go in a file. The flag appends the same way as
+    // `--append-system-prompt`.
+    if (system !== undefined) {
+      const dir = mkdtempSync(join(tmpdir(), 'dsbot-claude-'))
+      const path = join(dir, 'prompt.txt')
+      this.systemPromptPath = path
+      try { writeFileSync(path, system, { encoding: 'utf8', mode: 0o600 }) } catch (error) {
+        this.releasePrompt()
+        throw error
+      }
+      args.push('--append-system-prompt-file', path)
+    }
     if (mode !== undefined) args.push('--permission-mode', mode)
     if (model !== undefined && model !== 'default') args.push('--model', model)
     // Print mode has no one to ask: without a prompt tool a call that needs
@@ -111,12 +135,18 @@ class ClaudeSession {
       args.push('--allowedTools', 'mcp__dsbot')
     }
     this.resumeId = resumeId
-    const child = this.child = spawnAgent(bin, args, {
-      env: cleanEnv(this.engine.env ?? {}),
-      cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
+    let child
+    try {
+      child = this.child = spawnAgent(bin, args, {
+        env: cleanEnv(this.engine.env ?? {}),
+        cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    } catch (error) {
+      this.releasePrompt()
+      throw error
+    }
     // stderr is not part of the protocol, but it is where a CLI that cannot
     // start says why; its tail goes into the error the turn shows.
     let stderr = ''
@@ -140,6 +170,7 @@ class ClaudeSession {
     })
     child.on('error', (error) => {
       this.dead = true
+      this.releasePrompt()
       const failure = fail(`${this.engine.engine.name} could not start: ${error.message}`)
       this.rejectStart?.(failure)
       this.rejectStart = undefined
@@ -147,6 +178,7 @@ class ClaudeSession {
     })
     child.on('exit', (code, signal) => {
       this.dead = true
+      this.releasePrompt()
       // Claude Code deletes old conversations; resuming one that is gone exits
       // before init with this line on stderr.
       if (this.resumeId !== undefined && this.cliSessionId === undefined && /no conversation found/i.test(stderr)) this.resumeMissing = true
@@ -265,6 +297,9 @@ class ClaudeSession {
 
   kill() {
     this.dead = true
+    // The CLI reads the prompt file as it starts, so the file stays until
+    // exit. A session that never spawned has nothing to wait for.
+    if (this.child === undefined) this.releasePrompt()
     this.child?.kill('SIGTERM')
     setTimeout(() => { try { this.child?.kill('SIGKILL') } catch {} }, 5_000).unref?.()
     this.child = undefined
