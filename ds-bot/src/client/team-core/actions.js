@@ -146,7 +146,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
         if (subjectOf(snap, state.details) === subjectOf(snap, id)) return { ...state, details: id }
         const view = state.view === 'workspace'
           ? (state.rightPanel !== undefined && !hasWorkspace ? 'details' : 'workspace')
-          : state.view === 'browser' && snap.byId[id] === undefined ? 'details'
+          : (state.view === 'browser' || state.view === 'computer') && snap.byId[id] === undefined ? 'details'
             : state.view === 'side' && !(snap.sideChats?.[snap.byId[id]?.id] ?? []).some(chat => chat?.id === state.side) ? 'details'
               : state.view === 'task' ? 'details'
                 : state.view
@@ -366,6 +366,8 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     dismissView: sessionId => after(call('dismiss-view', { sessionId: partFor(sessionId) })),
     deleteBtw: (sessionId, cardId) => after(call('btw-delete', { sessionId, cardId })),
     answerApproval: (id, choice) => after(call('approval-answer', { id, choice })),
+    openComputer: id => ui.set(state => ({ ...state, details: id, view: 'computer', settings: null, renaming: false, tab: null, panelYield: yieldTo(state, 'computer') })),
+    computerCall: (method, body) => call(`computer-${method}`, body),
     computerSetEnabled: enabled => after(call('computer-set-enabled', { enabled })),
     computerSetLevel: (botId, level) => after(call('computer-set-level', { botId, level })),
     computerRevokeApp: (botId, appKey) => after(call('computer-revoke-app', { botId, appKey })),

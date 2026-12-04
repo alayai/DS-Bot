@@ -15,6 +15,7 @@ const bundle = await build({
   stdin: { resolveDir: root, contents: `
     import React from 'react'
     import { createRoot } from 'react-dom/client'
+    import { teamActions } from './src/client/team-core/actions.js'
     import { BotPanel, BROWSER_CSS } from './src/client/browser-pane.js'
     import { SHELL_CSS } from './src/client/styles.js'
     import { COMPUTER_CSS } from './src/client/computer-pane.js'
@@ -25,8 +26,8 @@ const bundle = await build({
       key: id + readOnly, pane: { id, view: 'details' }, room: innerWidth,
       roster: { byId: {}, exchangeTurns: {}, roomsById: { [id]: {id, name: id, members: []} }, readOnly, memory: false },
       useSessions: pick => pick({ byId: {} }), useSessionStatus: pick => pick(new Map()),
-      useBrowserTabs: empty, useBrowserPages: empty, useActivity: empty,
-      actions: { computerCall: window.desktop },
+      useBrowserTabs: empty, useBrowserPages: empty, useActivity: empty, useWork: empty,
+      actions: teamActions({ call: window.desktop }),
     }))
     window.show('one')` },
   nodePaths: (process.env.NODE_PATH ?? '').split(delimiter).filter(Boolean),
@@ -64,7 +65,9 @@ try {
   })
   const firstList = Promise.withResolvers(), entered = Promise.withResolvers()
   let listCalls = 0, reconnects = 0
-  await page.exposeFunction('desktop', async (method, args) => {
+  await page.exposeFunction('desktop', async (endpoint, args) => {
+    assert.ok(endpoint.startsWith('computer-'))
+    const method = endpoint.slice('computer-'.length)
     if (method === 'group-list' && ++listCalls === 1) { entered.resolve(); await firstList.promise }
     if (method === 'reconnect') { reconnects++; return service.reconnect(args) }
     if (method === 'input') return service.humanAct(args)

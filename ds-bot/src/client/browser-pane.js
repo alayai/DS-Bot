@@ -16,7 +16,7 @@ import { DetailsDrawer } from './details-drawer.js'
 import { ComputerView, ComputerSetup } from './computer-pane.js'
 import { SideChatView } from './side-chat.js'
 import { panelHasStrip, sideChatsOf, stripMenuKeys } from './side-model.js'
-import { FolderIcon, RightSidebarIcon, SideIcon, TerminalIcon } from './icons.js'
+import { FolderIcon, MonitorIcon, RightSidebarIcon, SideIcon, TerminalIcon } from './icons.js'
 import { ImportCard, ImportMenu, PreviewCard, RemoteDebugCard, SafariPermissionCard, orderImportSources, siteMatchesHost, useCookieImportFlow } from './cookie-import-ui.js'
 import { t } from './i18n.js'
 import { hasComputerEntry } from './computer-model.js'
@@ -151,7 +151,7 @@ export function menuItemFor(key, actions, subject) {
   switch (key) {
     case 'browser': return { key, icon: GlobeIcon, label: t('Browser'), onPick: report(() => actions.openBrowser(subject)) }
     case 'new-tab': return { key, icon: PlusTabIcon, label: t('New browser tab'), onPick: report(() => actions.browserNewTab(subject)) }
-    case 'computer': return { key, icon: WindowIcon, label: t('Private desktop'), onPick: report(() => actions.openComputer(subject)) }
+    case 'computer': return { key, icon: MonitorIcon, label: t('Private desktop'), onPick: report(() => actions.openComputer(subject)) }
     case 'side': return { key, icon: SideIcon, label: t('Side chat'), onPick: report(() => actions.newSideChat(subject)) }
     case 'terminal': return { key, icon: TerminalIcon, label: t('Terminal'), onPick: report(() => actions.newTerminal()) }
     case 'files': return { key, icon: FolderIcon, label: t('Files'), onPick: report(() => actions.openFiles()) }

@@ -50267,7 +50267,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
           if (state.rightPanel !== void 0) return { ...state, details: null, view: "details", task: null, renaming: false, tab: null, side: null };
         }
         if (subjectOf(snap, state.details) === subjectOf(snap, id)) return { ...state, details: id };
-        const view = state.view === "workspace" ? state.rightPanel !== void 0 && !hasWorkspace ? "details" : "workspace" : state.view === "browser" && snap.byId[id] === void 0 ? "details" : state.view === "side" && !(snap.sideChats?.[snap.byId[id]?.id] ?? []).some((chat) => chat?.id === state.side) ? "details" : state.view === "task" ? "details" : state.view;
+        const view = state.view === "workspace" ? state.rightPanel !== void 0 && !hasWorkspace ? "details" : "workspace" : (state.view === "browser" || state.view === "computer") && snap.byId[id] === void 0 ? "details" : state.view === "side" && !(snap.sideChats?.[snap.byId[id]?.id] ?? []).some((chat) => chat?.id === state.side) ? "details" : state.view === "task" ? "details" : state.view;
         return { ...state, details: id, view, task: null, renaming: false, tab: null };
       });
     },
@@ -50506,6 +50506,8 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     dismissView: (sessionId) => after(call2("dismiss-view", { sessionId: partFor(sessionId) })),
     deleteBtw: (sessionId, cardId) => after(call2("btw-delete", { sessionId, cardId })),
     answerApproval: (id, choice) => after(call2("approval-answer", { id, choice })),
+    openComputer: (id) => ui.set((state) => ({ ...state, details: id, view: "computer", settings: null, renaming: false, tab: null, panelYield: yieldTo(state, "computer") })),
+    computerCall: (method, body) => call2(`computer-${method}`, body),
     computerSetEnabled: (enabled) => after(call2("computer-set-enabled", { enabled })),
     computerSetLevel: (botId, level) => after(call2("computer-set-level", { botId, level })),
     computerRevokeApp: (botId, appKey) => after(call2("computer-revoke-app", { botId, appKey })),
@@ -104909,7 +104911,7 @@ function menuItemFor(key, actions, subject) {
     case "new-tab":
       return { key, icon: PlusTabIcon, label: t("New browser tab"), onPick: report(() => actions.browserNewTab(subject)) };
     case "computer":
-      return { key, icon: WindowIcon, label: t("Private desktop"), onPick: report(() => actions.openComputer(subject)) };
+      return { key, icon: MonitorIcon, label: t("Private desktop"), onPick: report(() => actions.openComputer(subject)) };
     case "side":
       return { key, icon: SideIcon, label: t("Side chat"), onPick: report(() => actions.newSideChat(subject)) };
     case "terminal":
