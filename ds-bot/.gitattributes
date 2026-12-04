@@ -6,3 +6,4 @@ link.js text eol=lf
 
 # Generated runtime hashes cover exact bytes; the builder emits canonical LF.
 computer-runtime/** -text
+src/shared/release-notes-generated.js text eol=lf
