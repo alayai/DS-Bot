@@ -73,7 +73,9 @@ const savedWidth = () => {
 // `room` is what the panel and the conversation share: the viewport minus the
 // left column's footprint (frame-layout.js). The panel never takes the last
 // MIN_CHAT px of it; below that it covers the conversation instead.
-const widthRange = (view, room) => (view === 'browser' || view === 'workspace' || view === 'computer'
+const widthRange = (view, room) => (view === 'resources'
+  ? [DETAILS_WIDTH, room - MIN_CHAT]
+  : view === 'browser' || view === 'workspace' || view === 'computer'
   ? [MIN_WIDTH, room - MIN_CHAT]
   : [DETAILS_WIDTH, Math.min(DETAILS_MAX, room - MIN_CHAT)])
 const fitWidth = (width, [low, high]) => Math.round(Math.max(low, Math.min(width, high)))
@@ -697,8 +699,10 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
   const instant = dragging || resizing
   const [reading, setReading] = useState(false)
 
-  const defaultWidth = view === 'browser' || view === 'computer' ? DEFAULT_WIDTH : view === 'workspace' ? DEFAULT_WORKSPACE_WIDTH : DETAILS_WIDTH
-  const panelWidth = fitWidth(width ?? defaultWidth, widthRange(view, room))
+  const [resourcesOpen, setResourcesOpen] = useState(false)
+  const widthView = view === 'details' && roomSubject && resourcesOpen ? 'resources' : view
+  const defaultWidth = widthView === 'resources' ? 720 : view === 'browser' || view === 'computer' ? DEFAULT_WIDTH : view === 'workspace' ? DEFAULT_WORKSPACE_WIDTH : DETAILS_WIDTH
+  const panelWidth = fitWidth(width ?? defaultWidth, widthRange(widthView, room))
   // Once the browser or workspace has shown, the Bot page keeps its width (up to DETAILS_MAX).
   useLayoutEffect(() => {
     if (width !== null) return
@@ -875,7 +879,7 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
     const panel = root.current
     const grip = event.currentTarget
     grip.setPointerCapture?.(event.pointerId)
-    const range = widthRange(view, room)
+    const range = widthRange(widthView, room)
     const from = { x: event.clientX, width: panelWidth }
     let next = panelWidth
     setDragging(true)
@@ -952,7 +956,7 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
           : (hasSubjectDetails || workspace === undefined)
             ? h('div', { key: `details:${subjectId}:${pane.renaming ? 'rename' : ''}:${pane.tab ?? ''}`, className: 'bt-panel-view' },
                 h(DetailsDrawer, {
-                  sessionId: pane.id, startRenaming: pane.renaming, startTab: pane.tab, hasStrip,
+                  sessionId: pane.id, onResourcesOpen: setResourcesOpen, leaving, startRenaming: pane.renaming, startTab: pane.tab, hasStrip,
                   roster, actions: panelActions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer,
                 }))
             : null)

@@ -1467,6 +1467,7 @@ export function install(rt) {
     if (room.memberDirs !== undefined) delete room.memberDirs[botId]
     const sessionId = room.sessions?.[botId]
     if (sessionId !== undefined) {
+      rt.computer?.revokeMember?.(room.id, sessionId)
       // Resolve live round waiters before removing groupOwners so waitersOf matches by (botId, roomId) too.
       rt.abortRoomWaiters?.(sessionId, { left: true })
       delete room.sessions[botId]
@@ -1506,6 +1507,7 @@ export function install(rt) {
   const retireGroupSession = (room, botId) => {
     const sessionId = room.sessions?.[botId]
     if (sessionId === undefined) return
+    rt.computer?.revokeMember?.(room.id, sessionId)
     delete room.sessions[botId]
     groupOwners.delete(sessionId)
     rt.cancelApprovals?.(sessionId)

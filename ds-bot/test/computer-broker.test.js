@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 import { test } from 'node:test'
 import { McpClient } from '../../computer-runtime/broker/mcp.mjs'
 import { assertContainer, assertLocalEndpoint, assertVolume, assertHomeImage, missingVolume } from '../../computer-runtime/broker/boundary.mjs'
@@ -203,7 +203,7 @@ test('Windows Broker launch uses fixed WSL argv without a command shell', async 
   const { brokerLaunch } = await import('../src/host/computer/providers/transport.js')
   const config = { image, entrypoint: '/mnt/d/with spaces/broker.mjs', wsl: { distribution: 'Ubuntu-24.04', node: '/usr/bin/node' } }
   assert.deepEqual(brokerLaunch(config, 'win32'), {
-    command: 'wsl.exe', args: ['--distribution', 'Ubuntu-24.04', '--exec', '/usr/bin/node', '/mnt/d/with spaces/broker.mjs', image, '--stdio'],
+    command: win32.join(process.env.SystemRoot || 'C:\\Windows', process.arch === 'ia32' && process.env.PROCESSOR_ARCHITEW6432 ? 'Sysnative' : 'System32', 'wsl.exe'), args: ['--distribution', 'Ubuntu-24.04', '--exec', '/usr/bin/node', '/mnt/d/with spaces/broker.mjs', image, '--stdio'],
   })
   for (const patch of [{ wsl: null }, { entrypoint: 'C:\\host.js' }, { image: 'latest' }, { wsl: { ...config.wsl, distribution: 'bad\nname' } }, { wsl: { ...config.wsl, distribution: '--help' } }]) {
     assert.throws(() => brokerLaunch({ ...config, ...patch }, 'win32'))

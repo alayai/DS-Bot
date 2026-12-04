@@ -128,7 +128,7 @@ function parseImageBody(text, contentType) {
   try { return JSON.parse(trimmed) } catch { /* a relay may stream the image event */ }
   if (!/event-stream/i.test(contentType) && !trimmed.startsWith('data:') && !trimmed.startsWith('event:')) return undefined
   let last
-  for (const block of trimmed.split(/\n\n+/)) {
+  for (const block of trimmed.replace(/\r\n?/g, '\n').split(/\n\n+/)) {
     const data = block.split(/\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
     if (data === '' || data === '[DONE]') continue
     try {
@@ -139,19 +139,37 @@ function parseImageBody(text, contentType) {
   return last
 }
 
-async function downloadImage(url, { baseURL, key, signal }) {
+async function readImageBody(response, limit) {
+  const tooLarge = () => Object.assign(new Error('Image API response is too large'), response.ok ? {} : { status: response.status })
+  if (Number(response.headers.get('content-length')) > limit) {
+    await response.body?.cancel()
+    throw tooLarge()
+  }
+  const chunks = []
+  let size = 0
+  // Exiting the async iterator cancels the stream, including chunked responses.
+  for await (const chunk of response.body ?? []) {
+    size += chunk.byteLength
+    if (size > limit) throw tooLarge()
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks, size)
+}
+
+async function downloadImage(url, { baseURL, key, signal, limit }) {
   let target
   try { target = new URL(url) } catch { throw new Error('Image API returned no image') }
   if (target.protocol !== 'https:' && target.protocol !== 'http:') throw new Error('Image API returned no image')
   let origin
   try { origin = new URL(baseURL) } catch { origin = undefined }
-  const headers = origin && origin.host === target.host && key ? { Authorization: `Bearer ${key}` } : {}
+  const headers = target.protocol === 'https:' && target.origin === origin?.origin && key ? { Authorization: `Bearer ${key}` } : {}
   const response = await fetch(target.href, { signal, headers, redirect: 'follow' })
-  if (!response.ok) throw Object.assign(new Error(`Image download failed (${response.status})`), { status: response.status })
-  const length = Number(response.headers.get('content-length'))
-  if (Number.isFinite(length) && length > IMAGE_BYTES_MAX) throw new Error('Image API response is too large')
-  const bytes = Buffer.from(await response.arrayBuffer())
-  if (bytes.length === 0 || bytes.length > IMAGE_BYTES_MAX || imageExtension(bytes) === undefined) throw new Error('Image API returned no image')
+  if (!response.ok) {
+    await response.body?.cancel()
+    throw Object.assign(new Error(`Image download failed (${response.status})`), { status: response.status })
+  }
+  const bytes = await readImageBody(response, limit)
+  if (imageExtension(bytes) === undefined) throw new Error('Image API returned no image')
   return bytes
 }
 
@@ -458,16 +476,13 @@ export function install(rt) {
           signal,
         })
         if (!response.ok) {
-          const raw = await response.text()
+          const raw = (await readImageBody(response, IMAGE_BYTES_MAX)).toString('utf8')
           let payload
           try { payload = JSON.parse(raw) } catch { payload = undefined }
           const message = payload?.error?.message ?? payload?.message ?? raw.slice(0, 300)
           throw Object.assign(new Error(String(message).replaceAll(key, '<redacted>')), { status: response.status })
         }
-        const declared = Number(response.headers.get('content-length'))
-        if (Number.isFinite(declared) && declared > IMAGE_BYTES_MAX) throw new Error('Image API response is too large')
-        const body = Buffer.from(await response.arrayBuffer())
-        if (body.length > IMAGE_BYTES_MAX) throw new Error('Image API response is too large')
+        const body = await readImageBody(response, IMAGE_BYTES_MAX)
         const contentType = response.headers.get('content-type') ?? ''
         let pictures
         let usage = {}
@@ -480,9 +495,12 @@ export function install(rt) {
           const found = imagesFromPayload(payload)
           if (found.length === 0) throw new Error('Image API returned no image')
           pictures = []
+          let remaining = IMAGE_BYTES_MAX
           for (const item of found) {
-            const bytes = item.base64 ? Buffer.from(item.base64, 'base64') : await downloadImage(item.url, { baseURL, key, signal })
+            const bytes = item.base64 ? Buffer.from(item.base64, 'base64') : await downloadImage(item.url, { baseURL, key, signal, limit: remaining })
             if (bytes.length === 0) continue
+            if (bytes.length > remaining) throw new Error('Image API response is too large')
+            remaining -= bytes.length
             pictures.push({ bytes, caption: item.caption })
           }
           if (pictures.length === 0) throw new Error('Image API returned no image')

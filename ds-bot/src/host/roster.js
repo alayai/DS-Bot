@@ -1,3 +1,4 @@
+import { closeGroupDesktops } from './computer/group-resources.js'
 // Roster: creating, changing, and deleting Bots and group chats, the Main Bot role, and
 // the first Main Bot of a new team.
 import { isMissingSessionError, openSessions, ownChatSessions, retiredTaskSessionIds } from './threads.js'
@@ -1462,7 +1463,19 @@ export function install(rt) {
     return { room, changes }
   }
 
-  async function deleteRoom(id) {
+  async function deleteRoom(id, confirmation) {
+    rt.closingDesktopRooms ??= new Set()
+    if (rt.closingDesktopRooms.has(id)) throw new Error('Group deletion is already in progress.')
+    rt.closingDesktopRooms.add(id)
+    try {
+      if (!rt.roomOf(id)) throw new Error('Unknown group chat')
+      await closeGroupDesktops(rt, id, confirmation)
+      const result = await deleteRoomAfterDesktops(id)
+      void rt.computer?.groups?.reconcile().catch(() => {})
+      return result
+    } finally { rt.closingDesktopRooms.delete(id) }
+  }
+  async function deleteRoomAfterDesktops(id) {
     const room = rt.roomOf(id)
     if (room === undefined) throw new Error('Unknown group chat')
     // Before the group's Sessions leave the state, which the archive reads.

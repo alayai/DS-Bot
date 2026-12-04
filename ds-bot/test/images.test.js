@@ -424,11 +424,72 @@ test('image turns save a URL, a data URL, raw bytes, or a streamed image', async
   assert.equal((await run()).at(-1).reason.kind, 'stop')
   fetch.mock.mockImplementationOnce(async () => new Response(bytes, { headers: { 'content-type': 'image/png' } }))
   assert.equal((await run()).at(-1).reason.kind, 'stop')
-  fetch.mock.mockImplementationOnce(async () => new Response(
-    `event: image_generation.completed\ndata: ${JSON.stringify({ b64_json: png })}\n\n`,
-    { headers: { 'content-type': 'text/event-stream' } },
-  ))
-  assert.equal((await run()).at(-1).reason.kind, 'stop')
+  for (const newline of ['\n', '\r\n', '\r']) {
+    const stream = ['event: progress', 'data: {}', '', 'event: image_generation.completed',
+      `data: ${JSON.stringify({ b64_json: png })}`, '', 'data: [DONE]', ''].join(newline)
+    fetch.mock.mockImplementationOnce(async () => new Response(stream, { headers: { 'content-type': 'text/event-stream' } }))
+    assert.equal((await run()).at(-1).reason.kind, 'stop')
+  }
+})
+
+test('only downloads at the HTTPS provider origin carry its authorization', async t => {
+  const { run, profile } = await imageTurn(t)
+  const replies = []
+  t.mock.method(globalThis, 'fetch', (...args) => replies.shift()(...args))
+  for (const [base, target, authorized] of [
+    ['https://provider.invalid', 'https://provider.invalid:443', true],
+    ['https://provider.invalid', 'http://provider.invalid', false],
+    ['https://provider.invalid', 'https://cdn.invalid', false],
+    ['https://provider.invalid', 'https://provider.invalid:444', false],
+    ['http://provider.invalid', 'http://provider.invalid', false],
+  ]) {
+    profile.baseURL = base + '/v1'
+    const url = target + '/tree.gif'
+    replies.push(async () => Response.json({ data: [{ url }] }))
+    replies.push(async (request, options) => {
+      assert.equal(request, new URL(url).href)
+      assert.equal(new Headers(options.headers).get('authorization'), authorized ? 'Bearer fixture' : null)
+      return new Response('GIF89a')
+    })
+    assert.equal((await run()).at(-1).reason.kind, 'stop')
+  }
+})
+
+test('oversized image bodies cancel before EOF and leave no generated files', async t => {
+  const { run, home } = await imageTurn(t)
+  const replies = []
+  t.mock.method(globalThis, 'fetch', (...args) => replies.shift()(...args))
+  const chunk = new Uint8Array(1024 * 1024)
+  for (const mode of ['generation', 'download', 'provider error', 'declared length', 'multiple downloads']) {
+    const url = 'https://cdn.invalid/tree.gif'
+    if (mode === 'download' || mode === 'multiple downloads') {
+      const data = mode === 'download' ? [{ url }] : [{ url }, { url }]
+      replies.push(async () => Response.json({ data }))
+    }
+    if (mode === 'multiple downloads') {
+      const first = new Uint8Array(2 * chunk.length)
+      first.set(Buffer.from('GIF89a'))
+      replies.push(async () => new Response(first))
+    }
+    let pulls = 0, cancelled = false
+    const body = new ReadableStream({
+      pull(controller) {
+        if (++pulls <= 32) controller.enqueue(chunk)
+        else controller.close()
+      },
+      cancel() { cancelled = true },
+    }, { highWaterMark: 0 })
+    replies.push(async () => new Response(body, {
+      status: mode === 'provider error' ? 503 : 200,
+      headers: mode === 'declared length' ? { 'content-length': 32 * chunk.length } : {},
+    }))
+    const { failure } = (await run()).at(-1).reason
+    assert.equal(failure?.message, 'Image API response is too large', mode)
+    if (mode === 'provider error') assert.equal(failure.status, 503)
+    assert.equal(cancelled, true, mode)
+    assert.equal(pulls, mode === 'declared length' ? 0 : mode === 'multiple downloads' ? 29 : 31, mode)
+    assert.deepEqual(await readdir(home), [])
+  }
 })
 
 test('image turns distinguish user cancellation, timeout and provider failure', async t => {

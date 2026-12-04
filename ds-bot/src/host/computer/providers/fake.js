@@ -17,6 +17,9 @@ export function createFakeComputer({ beforePerform } = {}) {
   return {
     protocolVersion: PROTOCOL_VERSION,
     kind: 'fake',
+    configure: async () => ({}),
+    groupEngine: async () => 'fake-engine',
+    destroyGroup: async record => { targets.delete(record.id); return { removed: true } },
     calls,
     targets,
     async inspect(record) {

@@ -2,7 +2,7 @@ import { createElement as h, useState } from 'react'
 import { t } from './i18n.js'
 
 const GIB = 1024 ** 3
-export function ComputerResources({ state, record, busy, save, measure }) {
+export function ComputerResources({ state, record, busy, save, measure, retryCleanup }) {
   const [draft, setDraft] = useState(null)
   if (!state?.limits) return null
   const values = draft ?? {
@@ -22,6 +22,10 @@ export function ComputerResources({ state, record, busy, save, measure }) {
   return h('details', { className: 'bt-computer-help' },
     h('summary', null, t('Desktop resources')),
     h('p', { className: 'bt-muted' }, t('These settings apply to every Bot desktop on this DSH host. Changing the running desktop limit never forcibly stops a desktop.')),
+    state.pendingGroupCleanup?.length ? h('div', { role: 'status' },
+      h('strong', null, t('Group desktops awaiting cleanup')),
+      ...state.pendingGroupCleanup.map(r => h('p', { key: r.id }, [r.roomId, r.name, r.problem].filter(Boolean).join(' · '))),
+      h('button', { type: 'button', className: 'bt-soft', disabled: busy, onClick: retryCleanup }, t('Retry'))) : null,
     input('Maximum running desktops', 'maxRunning', 1, 8),
     input('Idle stop after minutes (0 disables)', 'idleMinutes', 0, 10080),
     input('Stop desktops below free space (GiB, 0 disables)', 'stopGiB', 0, 1024, 0.25),

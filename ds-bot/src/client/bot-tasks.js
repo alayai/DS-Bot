@@ -344,6 +344,7 @@ export function TaskIslandPanel({ bot, room, roster, approvals = [], focusTaskId
 
         !isApproval && task
           ? h(Fragment, null,
+              task.resourceName ? h('div', { className: 'bt-btask-desc' }, t('Group resources') + ': ' + task.resourceName) : null,
               task.error ? h('div', { className: 'bt-btask-err' }, task.error) : null,
               task.summary ? h('div', { className: 'bt-btask-desc' }, task.summary)
                 : task.brief && task.brief !== task.title ? h('div', { className: 'bt-btask-desc' }, task.brief) : null)

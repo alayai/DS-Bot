@@ -5,6 +5,19 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 ## [Unreleased]
 
 
+## [0.4.7] - 2026-12-04
+
+### Added
+
+- **Group desktops in group Details**: list, add, stop, and delete shared group desktops from a **Group resources** tab, including offline list replies when the Computer runtime is not ready.
+- **Private desktop packaging & right sidebar**: ship `computer-runtime` in the plugin archive, keep the header right-sidebar toggle, and expose BotHub sidebar slots for companion plugins.
+- **Read-only team view & cloud export**: keep `botReadOnly` v1 and `botExport` v1 on the host channel.
+
+### Fixed
+
+- **Codex Desktop discovery & model listing**: prefer the newest Codex Desktop CLI when present, and paginate Codex model lists through `nextCursor`.
+
+
 ## [0.4.6] - 2026-12-03
 
 ### Added

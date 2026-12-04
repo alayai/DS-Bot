@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { z } from 'zod'
 import { createRuntime } from '../index.js'
+import { createFakeComputer } from '../src/host/computer/providers/fake.js'
 import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, TASK_HIDDEN_TEAM_TOOLS, TEAM_TOOLS } from '../src/host/constants.js'
 import { fakeContext } from './fake-ctx.js'
 import { BUILTIN_PACKS } from '../src/host/builtin-packs.js'
@@ -153,7 +154,7 @@ const start = (team = TEAM, services = {}, globals = [], shared = {}) => {
   let route
   const register = ctx.connection.fetch.register
   ctx.connection.fetch.register = (options) => { route = options; return register(options) }
-  rt = createRuntime(ctx, { home })
+  rt = createRuntime(ctx, { home, ...shared.config })
   const call = async (endpoint, payload) => (await route.fetch(new Request('http://localhost/api/bot', {
     method: 'POST', body: JSON.stringify({ endpoint, payload }),
   }))).json()
@@ -561,7 +562,7 @@ test('a Bot made without a model has the scoped tools before its first step', as
 })
 
 test('a group Session made for a member has the scoped tools before its first step', async (t) => {
-  const host = start()
+  const host = start(TEAM, {}, [], { config: { computer: { enabled: true }, computerProvider: createFakeComputer() } })
   t.after(host.stop)
   await host.call('state', {})
   const stop = new AbortController()
@@ -571,6 +572,10 @@ test('a group Session made for a member has the scoped tools before its first st
   host.emit('r1', 'user/message', { content: [{ type: 'text', text: 'launch moved' }], source: { kind: 'user' } })
   void host.tool('group_relay', {}, 'r1', { callId: 'r1', signal: stop.signal }).catch(() => {})
   await until(() => hasShowView(host, 's1'), 5000)
+  for (const name of ['group_desktops', 'computer_observe', 'computer_act']) {
+    assert.ok(scopedNames(host, 's1').includes(name), name + ' available on the first group turn')
+    assert.ok(!scopedNames(host, 'r1').includes(name), name + ' unavailable to the room relay')
+  }
   assert.ok(denied(host, 's1'), 'the blocking question tool is denied in the group scope')
 })
 

@@ -72,6 +72,7 @@ export function assertVolume(data, value) {
   const expected = quota ? { o: `size=${quota}` } : {}
   if (data?.Name !== value.volume || data.Driver !== 'local'
     || data.Labels?.['org.ds-bot.computer.id'] !== value.record.id
+    || (value.record.ownerKind === 'room' && data.Labels?.['org.ds-bot.computer.owner'] !== value.record.botId)
     || JSON.stringify(data.Options ?? {}) !== JSON.stringify(expected)
     || (quota && data.Labels?.['org.ds-bot.computer.quota'] !== String(quota))
     || (!quota && data.Labels?.['org.ds-bot.computer.quota'] !== undefined)) {

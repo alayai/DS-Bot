@@ -276,7 +276,11 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     deleteSection: id => after(call('section-delete', { id })),
     beginSectionRename: id => ui.set(state => ({ ...state, renameSection: id })),
     endSectionRename: () => ui.set(state => (state.renameSection ? { ...state, renameSection: null } : state)),
-    deleteRoom: id => after(call('delete-room', { id })),
+    deleteRoom: async id => {
+      const { resources, confirmation } = await call('computer-group-list', { roomId: id })
+      if (resources.length && !globalThis.confirm(t('Delete this group and all listed desktop files?') + '\n' + resources.map(item => [item.name, item.retention === 'persistent' ? t('Persistent desktop') : '', ...(item.tasks ?? [])].filter(Boolean).join(' · ')).join('\n'))) return false
+      return after(call('delete-room', { id, desktopConfirmation: confirmation }))
+    },
     openMenu: (menu) => { ui.set(state => ({ ...state, menu, palette: null })) },
     closeMenu: () => { ui.set(state => (state.menu ? { ...state, menu: null } : state)) },
     closeNewChat: () => { ui.set(state => (state.newChat || state.newChatSection ? { ...state, newChat: null, newChatSection: null } : state)) },

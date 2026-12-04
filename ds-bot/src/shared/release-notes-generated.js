@@ -1,6 +1,20 @@
 // Generated from src/shared/release-notes.json and ../CHANGELOG.md by `npm run build` (scripts/build-client.mjs). Do not edit by hand.
 export const RELEASE_NOTES = [
   {
+    "version": "0.4.7",
+    "date": "2026-12-04",
+    "notes": {
+      "en": {
+        "items": [
+          "Group desktops in group Details: list, add, stop, and delete shared group desktops from a Group resources tab, including offline list replies when the Computer runtime is not ready.",
+          "Private desktop packaging & right sidebar: ship computer-runtime in the plugin archive, keep the header right-sidebar toggle, and expose BotHub sidebar slots for companion plugins.",
+          "Read-only team view & cloud export: keep botReadOnly v1 and botExport v1 on the host channel.",
+          "Codex Desktop discovery & model listing: prefer the newest Codex Desktop CLI when present, and paginate Codex model lists through nextCursor."
+        ]
+      }
+    }
+  },
+  {
     "version": "0.4.6",
     "date": "2026-12-03",
     "notes": {

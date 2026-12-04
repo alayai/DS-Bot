@@ -3,7 +3,7 @@ import { uploadFile, downloadFile } from '../../../shared/computer-files.js'
 import { brokerLaunch, openBroker } from './transport.js'
 import { PROTOCOL_VERSION, refused } from '../contract.js'
 
-const LIFECYCLE = new Set(['start', 'stop', 'upgrade', 'checkpoint', 'restore', 'cleanup', 'rollback', 'recreate', 'maintenance', 'configure', 'portable-import'])
+const LIFECYCLE = new Set(['start', 'stop', 'upgrade', 'checkpoint', 'restore', 'cleanup', 'rollback', 'recreate', 'maintenance', 'configure', 'portable-import', 'destroy-group'])
 
 export function createBrokerProvider(config = {}) {
   let launch = brokerLaunch(config)
@@ -60,7 +60,7 @@ export function createBrokerProvider(config = {}) {
         return
       }
       if (message.ok) request.resolve(message.value)
-      else request.reject(refused('provider-failed', typeof message.error === 'string'
+      else request.reject(refused(request.method === 'start' && message.homeNotTouched === true ? 'start-preflight' : 'provider-failed', typeof message.error === 'string'
         ? message.error.slice(0, 300) : 'The Computer operation failed. Its effect may be unknown.'))
     })
     const failed = () => {
@@ -166,7 +166,7 @@ export function createBrokerProvider(config = {}) {
       pending.set(id, { peer, method, onProgress, resolve: finish(resolve), reject: finish(reject) })
       signal?.addEventListener('abort', abort, { once: true })
       try {
-        peer.send({ id, method, record, options: payload }, error => {
+        peer.send({ id, method: record?.ownerKind === 'room' ? 'group:' + method : method, record, options: payload }, error => {
           if (error && pending.get(id)?.peer === peer) {
             if (LIFECYCLE.has(method)) uncertainLifecycle = true
             pending.get(id)?.reject(refused('provider-unavailable', 'The Computer Broker could not receive this request.'))
@@ -180,6 +180,13 @@ export function createBrokerProvider(config = {}) {
   }
   return {
     protocolVersion: PROTOCOL_VERSION, kind: 'local-container', image: config.image, images, actions: ['click', 'text', 'key', 'scroll', 'drag'], maxActions: 1,
+    async groupEngine() {
+      const result = await call('health')
+      if (result?.groupDesktops !== 1 || result.protocolVersion !== PROTOCOL_VERSION
+        || !/^[a-f0-9]{64}$/.test(result.runtimeKey ?? '') || result.runtimeKey !== runtimeKey) throw refused('unsupported', 'Update the Computer runtime to use group desktops.')
+      return result.runtimeKey
+    },
+    destroyGroup: record => call('destroy-group', record),
     async registerImage(image) {
       if (!/^sha256:[a-f0-9]{64}$/.test(image) || (!images.includes(image) && images.length >= 5)) throw refused('image-incompatible', 'Choose an immutable image within the prepared image limit.')
       await call('image-add', undefined, { image })
@@ -195,6 +202,7 @@ export function createBrokerProvider(config = {}) {
       }
       return result
     },
+    persistentGroups: launch.engine?.kind !== 'podman',
     restrictedNetwork: launch.engine?.kind !== 'podman',
     portableSupported: Boolean(config.native),
     portableExport: (record, options) => call('portable-export', record, options),

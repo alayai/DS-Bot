@@ -187,6 +187,12 @@ async function client(value, signal, key = 'client', session = value.modelSessio
 }
 // One chunk in flight per viewer bounds both IPC and stdio/WSL transport queues.
 const viewers = new Map()
+// A docker exec client can exit before its guest relay. The guest owns this
+// lock until the relay exits, so a retry cannot release keys underneath it.
+const controllerLock = `import socket
+controller_lock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+controller_lock.bind(bytes(1) + b'dsbot-vnc-controller')
+`
 const relay = `import os, socket, select
 s = socket.create_connection(('127.0.0.1', 5901), timeout=10)
 s.setblocking(False)
@@ -216,6 +222,10 @@ try:
 finally:
  s.close()
 `
+async function releaseDesktopInput(value) {
+  const code = await readFile(new URL('./release-input.py', import.meta.url), 'utf8')
+  await docker(['exec', '--user', '1000:1000', value.name, 'python3', '-c', controllerLock + code])
+}
 function closeViewer(id) {
   const viewer = viewers.get(id)
   if (!viewer) return
@@ -230,14 +240,14 @@ function closeViewer(id) {
     child.stdin.end(viewer.interactive ? viewer.filter.release() : undefined)
     child.stdout.resume()
   }) : Promise.resolve()
-  if (viewer.interactive) {
+  if (viewer.interactive && child) {
     // Preserve the cleanup promise until the next open/action/revoke observes it.
     viewer.value.inputCleanup = Promise.all([viewer.value.inputCleanup, exited]).then(async () => {
       const info = await inspect(viewer.value)
       if (!info?.State.Running) return
-      const code = await readFile(new URL('./release-input.py', import.meta.url), 'utf8')
-      await docker(['exec', '--user', '1000:1000', viewer.value.name, 'python3', '-c', code])
+      await releaseDesktopInput(viewer.value)
     }).catch(() => {
+      viewer.value.inputReleasePending = true
       viewer.value.dirty = true
       viewer.value.reconciled = false
     })
@@ -259,13 +269,15 @@ async function openViewer(value, id, signal, interactive = false) {
     const info = await inspect(value, signal)
     signal.throwIfAborted()
     if (viewer.closed || closing || !info?.State.Running || value.dirty) fail('Start the desktop before viewing it.')
-    const child = spawn(executable, engineCommand(engine, ['exec', '-i', '--user', '1000:1000', value.name, 'python3', '-c', relay]), {
+    const code = interactive ? controllerLock + relay : relay
+    const child = spawn(executable, engineCommand(engine, ['exec', '-i', '--user', '1000:1000', value.name, 'python3', '-c', code]), {
       ...(engine ? { env: engineEnvironment(engine) } : {}), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
     })
     viewer.child = child
     child.stdout.on('data', data => {
+      if (viewer.closed) return
       child.stdout.pause()
-      if (!viewer.closed) send({ stream: id, type: 'data', data: data.toString('base64') })
+      send({ stream: id, type: 'data', data: data.toString('base64') })
     })
     child.stdin.on('error', () => closeViewer(id))
     child.on('error', () => closeViewer(id))
@@ -310,6 +322,7 @@ async function revoke(value) {
   if (value.revoking) return value.revoking
   value.fence = null
   value.frame = null
+  if (!value.dirty) value.needsRevocation = true
   value.dirty = true
   value.abort?.abort()
   value.revoking = (async () => {
@@ -322,7 +335,7 @@ async function revoke(value) {
       const info = await inspect(value)
       if (info?.State.Running) {
         await value.transfers?.clear()
-        if (!value.reconciled) {
+        if (!value.reconciled && !(value.record.ownerKind === 'room' && value.record.retention === 'persistent')) {
           // A new Broker cannot account for input from a dead predecessor.
           // Stop its container; only an explicit start can resume this desktop.
           await docker(['stop', '--time', '5', value.name])
@@ -341,11 +354,15 @@ async function revoke(value) {
           await value.client?.close()
           await value.previewClient?.close()
           if ((await list()).length) fail('The driver did not revoke every input scope.')
+          // A replacement Broker has no record of keys left down by an old viewer.
+          if (value.inputReleasePending || !value.reconciled) await releaseDesktopInput(value)
         }
       }
       value.modelSession = `model-${randomUUID()}`
       value.previewSession = `preview-${randomUUID()}`
       value.reconciled = true
+      value.inputReleasePending = false
+      value.needsRevocation = false
       value.dirty = false
     } finally {
       await value.client?.close()
@@ -377,12 +394,13 @@ async function validateImage(image, signal) {
     || metadata.Config?.Labels?.['org.ds-bot.computer.protocol'] !== '1'
     || metadata.Config?.Labels?.['org.ds-bot.computer.driver'] !== '0.37.0') fail('Unsupported desktop image.')
 }
-async function start(value, signal) {
+async function start(value, signal, firstStart) {
   const image = imageOf(value)
   const record = value.record
   await validateImage(image, signal)
   if (record.homeQuotaBytes) await probeHomeQuota(docker, image, engine, signal)
   await prepareNetwork(value, { docker, engine, image: baseImage, signal })
+  if (firstStart) firstStart.preflight = false
   const info = await inspect(value, signal)
   if (!info?.State.Running) {
     let volume
@@ -401,7 +419,8 @@ async function start(value, signal) {
       value.previewClient = null
       await docker(['rm', info.Id], signal)
     }
-    if (!volume) await docker(['volume', 'create', ...quotaArguments(record.homeQuotaBytes, engine), '--label', `org.ds-bot.computer.id=${record.id}`, '--label', `org.ds-bot.computer.image=${image}`, value.volume], signal)
+    if (!volume && (record.homeEstablished || record.startPending)) fail('The original group desktop home is missing.')
+    if (!volume) await docker(['volume', 'create', ...(record.ownerKind === 'room' ? ['--label', `org.ds-bot.computer.owner=${record.botId}`] : []), ...quotaArguments(record.homeQuotaBytes, engine), '--label', `org.ds-bot.computer.id=${record.id}`, '--label', `org.ds-bot.computer.image=${image}`, value.volume], signal)
     await docker(createArgs(value), signal)
     const created = await inspect(value, signal)
     if (!created || !/^[a-f0-9]{64}$/.test(created.Id ?? '')) fail('The new desktop container could not be verified.')
@@ -424,7 +443,14 @@ async function retireCandidate(value, options, signal, existing) {
   if (info?.State.Running) await docker(['stop', '--time', '5', candidate.name], signal)
   if (info) await docker(['rm', candidate.name], signal)
 }
-async function dispatch(method, record, options, signal, onProgress) {
+async function verifyCurrentEngine(signal) {
+  if (engine) await discoverEngine(engine)
+  else {
+    const id = JSON.parse((await docker(['info', '--format', '{{json .ID}}'], signal)).stdout)
+    if (createHash('sha256').update(JSON.stringify(['docker', process.env.DOCKER_HOST, id])).digest('hex') !== runtimeKey) fail('The desktop engine changed. Restore the original engine before cleanup.')
+  }
+}
+async function dispatch(method, record, options, signal, onProgress, firstStart) {
   await localRuntime()
   if (method === 'image-add') {
     if (!/^sha256:[a-f0-9]{64}$/.test(options.image ?? '') || (!allowedImages.includes(options.image) && allowedImages.length >= 5)) fail('Invalid prepared image.')
@@ -433,11 +459,7 @@ async function dispatch(method, record, options, signal, onProgress) {
     return { image: options.image }
   }
   if (method === 'maintenance') {
-    if (engine) await discoverEngine(engine)
-    else {
-      const id = JSON.parse((await docker(['info', '--format', '{{json .ID}}'], signal)).stdout)
-      if (createHash('sha256').update(JSON.stringify(['docker', process.env.DOCKER_HOST, id])).digest('hex') !== runtimeKey) fail('The desktop engine changed. Restore the original engine before cleanup.')
-    }
+    await verifyCurrentEngine(signal)
     const result = await maintainStorage(options.action, options, { docker, signal, images: allowedImages, baseImage, runtimeKey })
     if (result.kind === 'image') allowedImages.splice(allowedImages.indexOf(result.removed), 1)
     return result
@@ -457,7 +479,15 @@ async function dispatch(method, record, options, signal, onProgress) {
     if (!Number.isSafeInteger(cpu) || !Number.isSafeInteger(memoryBytes)) fail('The engine capacity could not be verified.')
     return { cpu, memoryBytes }
   }
-  if (method === 'health') return { protocolVersion: 1, runtimeKey }
+  if (method === 'health') return { protocolVersion: 1, runtimeKey, groupDesktops: 1 }
+  if (method.startsWith('group:')) {
+    if (record?.ownerKind !== 'room' || !/^[a-f0-9-]{36}$/.test(record.teamKey)
+      || typeof record.roomId !== 'string' || !/^[\w-]{1,160}$/.test(record.roomId) || record.engineKey !== runtimeKey) fail('Group desktop ownership or engine mismatch.')
+    method = method.slice(6)
+    if (method === 'destroy-group' || method === 'start') await verifyCurrentEngine(signal)
+    // Existing driver and network boundaries use a single opaque owner label.
+    record = { ...record, botId: 'room-' + createHash('sha256').update(JSON.stringify([record.teamKey, record.roomId])).digest('hex') }
+  } else if (record?.ownerKind === 'room') fail('Group desktops require the group protocol.')
   const value = target(record)
   const image = imageOf(value)
   if (method === 'inspect') {
@@ -469,6 +499,7 @@ async function dispatch(method, record, options, signal, onProgress) {
       if (volume) assertVolume(volume, value)
     }
     return { phase: value.dirty ? 'error' : info?.State.Running ? 'ready' : 'stopped', provider: 'local-container', isolation: 'container',
+      inputRecoveryRequired: Boolean((value.inputReleasePending || value.needsRevocation) && value.dirty && !value.revoking && info?.State.Running),
       image: info?.Image ?? volume?.Labels?.['org.ds-bot.computer.image'] ?? null, homeExists: Boolean(info || volume) }
   }
   if (method === 'viewer-open') return await openViewer(value, options.stream, signal, options.interactive ?? false)
@@ -498,7 +529,7 @@ async function dispatch(method, record, options, signal, onProgress) {
     value.dirty = false
     return { configured: true }
   }
-    if (method === 'start') return await start(value, signal)
+    if (method === 'start') return await start(value, signal, firstStart)
     if (method === 'stop') {
       closeViewers(value)
       value.fence = null
@@ -514,6 +545,21 @@ async function dispatch(method, record, options, signal, onProgress) {
     }
     if (method === 'quota-check') return probeHomeQuota(docker, image, engine, signal)
     if (method === 'diagnostics') return { storage: await storageUsage(value, { docker, image, signal }), image, network: desktopPolicy(record.policy).network, isolation: 'container' }
+    if (method === 'destroy-group' && record.ownerKind === 'room' && record.deleting) {
+      const info = await inspect(value, signal)
+      if (info) {
+        if (!/^[0-9a-f]{64}$/.test(info.Id)) fail('Unverified group desktop container.')
+        await docker(['rm', '-f', info.Id], signal)
+      }
+      await removeNetwork(value, { docker, image: baseImage, signal })
+      const volume = await ownedVolume(value.volume, value, docker, signal, { missing: true })
+      if (volume) {
+        assertHomeImage(volume, record, image)
+        await docker(['volume', 'rm', value.volume], signal)
+      }
+      targets.delete(record.id)
+      return { removed: true }
+    }
     if (method === 'cleanup') {
       if (options.targetImage && options.staged) await retireCandidate(value, options, signal)
       return await cleanup(value, options, docker, signal)
@@ -605,8 +651,9 @@ async function dispatch(method, record, options, signal, onProgress) {
     }
     fail('Unsupported Broker operation.')
   } catch (error) {
-    if (!['preview', 'files', 'diagnostics'].includes(method)) {
+    if (!firstStart?.preflight && !['preview', 'files', 'diagnostics'].includes(method)) {
       value.dirty = true
+      value.needsRevocation = ['observe', 'perform', 'browser-observe', 'browser-perform'].includes(method)
       value.fence = null
       value.frame = null
     }
@@ -623,11 +670,13 @@ function receive(message) {
   if (closing || !Number.isSafeInteger(message?.id) || requests.has(message.id)) return
   const abort = new AbortController()
   requests.set(message.id, abort)
-  void dispatch(message.method, message.record, message.options ?? {}, abort.signal, progress => send({ id: message.id, progress })).then(
+  // Only a reply from before any home mutation permits retrying a first allocation.
+  const firstStart = message.method === 'group:start' ? { preflight: true } : null
+  void dispatch(message.method, message.record, message.options ?? {}, abort.signal, progress => send({ id: message.id, progress }), firstStart).then(
     value => send({ id: message.id, ok: true, value }),
     error => {
       send({
-        id: message.id, ok: false,
+        id: message.id, ok: false, ...(firstStart?.preflight ? { homeNotTouched: true } : {}),
         error: error.public === true ? error.message
           : `Computer operation failed (${error.operation ?? 'protocol'}, ${String(error.code ?? error.name).slice(0, 40)}). Input may have executed; observe before continuing.`,
       })
@@ -659,6 +708,7 @@ async function shutdown() {
   for (const abort of requests.values()) abort.abort()
   await Promise.allSettled([...targets.values()].map(async value => {
     await revoke(value)
+    if (value.record.ownerKind === 'room' && value.record.retention === 'persistent' && value.record.desiredState === 'running' && !value.record.deleting) return
     const info = await inspect(value)
     if (info?.State.Running) await docker(['stop', '--time', '5', value.name])
     await stopNetwork(value, { docker, image: baseImage })
@@ -669,7 +719,7 @@ const transferReaper = setInterval(() => {
   if (closing) return
   for (const value of targets.values()) {
     if (!value.busy && !value.revoking && value.transfers?.expired()) {
-      void dispatch('files', value.record, { operation: 'expire' }, AbortSignal.timeout(20_000)).catch(() => {})
+      void dispatch(value.record.ownerKind === 'room' ? 'group:files' : 'files', value.record, { operation: 'expire' }, AbortSignal.timeout(20_000)).catch(() => {})
     }
   }
 }, 30_000)
