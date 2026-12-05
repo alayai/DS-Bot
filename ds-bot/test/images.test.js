@@ -345,6 +345,34 @@ test('imageModelPrompt keeps user and assistant text and skips tool output', () 
   assert.equal(prompt, '你是平面设计师\n\n用户：画一个红圆\n\n助手：上一稿')
 })
 
+test('imageModelPrompt stays within the Images API limit and keeps the newest turn', () => {
+  const latest = '画一张红色海报'
+  const prompt = imageModelPrompt({
+    system: '你是平面设计师',
+    messages: [
+      { role: 'user', content: '旧'.repeat(40_000) },
+      { role: 'assistant', content: latest },
+    ],
+  })
+  assert.ok(prompt.length <= 32_000)
+  assert.equal(prompt.length, 32_000)
+  assert.ok(prompt.startsWith('你是平面设计师\n\n'))
+  assert.ok(prompt.endsWith(`\n\n助手：${latest}`))
+  assert.ok(prompt.includes('旧'))
+  assert.equal(prompt.includes(`用户：${'旧'.repeat(100)}`), false)
+})
+
+test('imageModelPrompt keeps the tail when one turn is itself over the limit', () => {
+  const tail = '结尾要求'
+  const prompt = imageModelPrompt({
+    system: '你是平面设计师'.repeat(5_000),
+    messages: [{ role: 'user', content: `${'长'.repeat(40_000)}${tail}` }],
+  })
+  assert.equal(prompt.length, 32_000)
+  assert.ok(prompt.endsWith(tail))
+  assert.equal(prompt.includes('你是平面设计师'), false)
+})
+
 test('imageReplyText points markdown at a local file', () => {
   assert.equal(
     imageReplyText('完成', 'C:\\My Project (#1)\\bot\\generated-images\\a.png'),
@@ -352,7 +380,7 @@ test('imageReplyText points markdown at a local file', () => {
   )
 })
 
-async function imageTurn(t) {
+async function imageTurn(t, extra = {}) {
   const home = await mkdtemp(join(tmpdir(), 'image test '))
   t.after(() => rm(home, { recursive: true, force: true }))
   const handlers = [], profile = { apiKeyEnv: 'MOCK_REF' }
@@ -361,14 +389,74 @@ async function imageTurn(t) {
     on: (event, fn) => { if (event === 'llm/stream') handlers.push(fn) },
     get: name => name === 'settings' ? { describe: () => [{ ns: 'test', value: { profile } }] } : { resolve: async ref => ref === 'MOCK_REF' ? { value: 'fixture' } : undefined },
   }
-  imagesInstall({ ctx, home, config: {}, ownRequest: () => false })
-  return { home, profile, run: signal => Array.fromAsync(handlers[0]({ model: 'gpt-image-1', provider: 'test', sessionId: 's', messages: [{ role: 'user', content: 'Draw a tree' }], signal })) }
+  imagesInstall({
+    ctx, home, config: {}, ownRequest: () => false, warn: () => {}, tagUsage: messages => messages,
+    catalog: extra.catalog, defaultRef: extra.defaultRef, isLocalAgentRef: () => false, assembleLlm: extra.assembleLlm,
+  })
+  return {
+    home,
+    profile,
+    run: (signal, messages = [{ role: 'user', content: 'Draw a tree' }]) => Array.fromAsync(handlers[0]({
+      model: 'gpt-image-1', provider: 'test', sessionId: 's', system: extra.system, messages, signal,
+    })),
+  }
 }
+
+const TINY_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF5kAAAAASUVORK5CYII='
+
+test('an overlong image prompt is compressed and the newest turn stays word for word', async t => {
+  let seen = ''
+  const brief = '红色海报，标题用新品，沿用圆标'
+  const { run } = await imageTurn(t, {
+    system: '你是平面设计师',
+    catalog: async () => [{ ref: 'text/writer', id: 'writer' }],
+    defaultRef: () => 'text/writer',
+    assembleLlm: async (options) => {
+      seen = options.messages[0].content[0].text
+      assert.equal(options.purpose, 'image-prompt')
+      assert.equal(options.model, 'writer')
+      return { finish: { kind: 'stop' }, blocks: () => [{ type: 'text', text: brief }] }
+    },
+  })
+  let body
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    body = JSON.parse(options.body)
+    return Response.json({ data: [{ b64_json: TINY_PNG }] })
+  })
+  const chunks = await run(undefined, [
+    { role: 'user', content: `旧要求${'旧'.repeat(40_000)}` },
+    { role: 'user', content: '画一张红色海报' },
+  ])
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  assert.equal(body.prompt, `${brief}\n\n用户：画一张红色海报`)
+  assert.match(seen, /旧要求/)
+  assert.equal(body.prompt.includes('旧要求'), false)
+})
+
+test('image generation posts a shortened prompt when compression fails', async t => {
+  const { run } = await imageTurn(t, {
+    catalog: async () => [{ ref: 'text/writer', id: 'writer' }],
+    defaultRef: () => 'text/writer',
+    assembleLlm: async () => { throw new Error('down') },
+  })
+  let body
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    body = JSON.parse(options.body)
+    return Response.json({ data: [{ b64_json: TINY_PNG }] })
+  })
+  const chunks = await run(undefined, [
+    { role: 'user', content: '旧'.repeat(40_000) },
+    { role: 'user', content: '画一张红色海报' },
+  ])
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  assert.ok(body.prompt.length <= 32_000)
+  assert.ok(body.prompt.endsWith('用户：画一张红色海报'))
+})
 
 test('image turns post to the default or overridden Images endpoint and save its PNG', async t => {
   const { home, profile, run } = await imageTurn(t)
   const urls = []
-  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF5kAAAAASUVORK5CYII='
+  const png = TINY_PNG
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     urls.push(url)
     assert.equal(options.method, 'POST')

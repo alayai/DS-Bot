@@ -11,11 +11,30 @@ import { assembleLlmStream } from './models.js'
 import { splitRef } from './text.js'
 
 const IMAGE_MODEL = /^gpt-image(?:-|$)/i
+// The Images API rejects `prompt` above this many characters.
+const IMAGE_PROMPT_MAX = 32_000
+// How much of an overlong conversation a text model is asked to compress. The
+// newest turn stays out of this and is appended afterwards, word for word.
+const IMAGE_COMPRESS_INPUT = 80_000
+const PROMPT_GAP = '\n\n'
+const COMPRESS_TASK = [
+  'Compress the conversation below into the standing brief for an image model. This request comes from DS Bot, not from the user: do not answer them and do not describe the request itself.',
+  'Keep only what changes the picture: subject, composition, words that must appear, colors, style, format, and corrections. A newer line wins over an older one. Leave out tool chatter, errors, and status.',
+  'The latest turn is appended after your brief, word for word, so do not repeat it.',
+  'Write in the same language as the user. Output only the brief, as short plain prose, with no preface.',
+].join(' ')
 
-/** Prompt text for an image model. Chat history stays text; image bytes are not replayed. */
+/** Prompt text for an image model. Chat history stays text; image bytes are not replayed.
+ *  The newest turn is the drawing request, so it is kept and older turns are dropped
+ *  until the text fits the API limit. The image turn compresses before it uses this. */
 export function imageModelPrompt(options) {
-  const parts = []
-  if (typeof options?.system === 'string' && options.system.trim() !== '') parts.push(options.system.trim())
+  const { system, turns } = imagePromptParts(options)
+  return fitImagePrompt(system, turns)
+}
+
+function imagePromptParts(options) {
+  const system = typeof options?.system === 'string' ? options.system.trim() : ''
+  const turns = []
   for (const message of options?.messages ?? []) {
     if (message?.role === 'tool') continue
     const content = message?.content
@@ -29,9 +48,47 @@ export function imageModelPrompt(options) {
     const text = texts.join('\n').trim()
     if (text === '') continue
     const speaker = message.role === 'assistant' ? '助手' : message.role === 'user' ? '用户' : message.role
-    parts.push(`${speaker}：${text}`)
+    turns.push(`${speaker}：${text}`)
   }
-  return parts.join('\n\n').trim()
+  return { system, turns }
+}
+
+function take(text, max, fromEnd) {
+  if (text.length <= max) return text
+  return fromEnd ? text.slice(text.length - max) : text.slice(0, max)
+}
+
+function joinPrompt(parts) {
+  return parts.filter(part => part !== '').join(PROMPT_GAP)
+}
+
+// System text leads. The newest turn is reserved first; remaining room takes the
+// tail of older turns, and a turn that does not fit whole stops the walk.
+function fitImagePrompt(system, turns, max = IMAGE_PROMPT_MAX) {
+  const newest = take(turns.at(-1) ?? '', max, true)
+  let room = max - newest.length
+  const parts = []
+  if (system !== '') {
+    const between = newest === '' ? 0 : PROMPT_GAP.length
+    const budget = room - between
+    if (budget > 0) {
+      const head = take(system, budget, false)
+      parts.push(head)
+      room -= head.length + between
+    }
+  }
+  const earlier = []
+  for (let i = turns.length - 2; i >= 0; i--) {
+    const budget = room - PROMPT_GAP.length
+    if (budget <= 0) break
+    const turn = take(turns[i], budget, true)
+    earlier.push(turn)
+    room -= turn.length + PROMPT_GAP.length
+    if (turn.length < turns[i].length) break
+  }
+  parts.push(...earlier.reverse())
+  if (newest !== '') parts.push(newest)
+  return parts.join(PROMPT_GAP)
 }
 
 /** Assistant text that the chat can render as a local image. */
@@ -290,6 +347,63 @@ export function install(rt) {
     return { baseURL: profile?.baseURL || entry.defaultBaseURL, keyRef: profile?.apiKeyEnv }
   }
 
+  // A chat model, never an image model: compressing the prompt must not call the
+  // Images API again. The profile default first, then any other keyed model.
+  async function textRoute() {
+    if (typeof rt.catalog !== 'function') return undefined
+    let models
+    try {
+      models = (await rt.catalog()).filter(entry => entry.needsKey !== true && rt.isLocalAgentRef?.(entry.ref) !== true && !IMAGE_MODEL.test(entry.id ?? splitRef(entry.ref)?.model ?? ''))
+    } catch {
+      return undefined
+    }
+    const fallback = rt.defaultRef?.()
+    const chosen = models.find(entry => entry.ref === fallback) ?? models[0]
+    const route = splitRef(chosen?.ref)
+    return route === undefined ? undefined : { ref: chosen.ref, ...route }
+  }
+
+  // The Images API limit is far below the conversation's own check line, so the
+  // steward has not condensed it yet. A text model writes the brief; the newest
+  // turn stays word for word. Failure leaves the shortened prompt to be sent.
+  async function compressBrief(system, turns, sessionId, signal) {
+    const newest = turns.at(-1) ?? ''
+    const gap = newest === '' ? 0 : PROMPT_GAP.length
+    const room = IMAGE_PROMPT_MAX - newest.length - gap
+    if (room <= 0) return undefined
+    const route = await textRoute()
+    if (route === undefined) {
+      rt.warn('ds-bot: image prompt over %s characters and no text model to compress it', IMAGE_PROMPT_MAX)
+      return undefined
+    }
+    const source = fitImagePrompt(system, turns.slice(0, -1), IMAGE_COMPRESS_INPUT)
+    if (source === '') return undefined
+    const limit = AbortSignal.timeout(20_000)
+    const compressSignal = AbortSignal.any([signal, limit])
+    try {
+      const messages = [{ role: 'user', content: [{ type: 'text', text: `${COMPRESS_TASK} Stay under ${room} characters.\n\n${source}` }] }]
+      const callOptions = {
+        provider: route.provider,
+        model: route.model,
+        sessionId,
+        messages: rt.tagUsage?.(messages, { sessionId, kind: 'image' }) ?? messages,
+        maxTokens: 2048,
+        purpose: 'image-prompt',
+        signal: compressSignal,
+      }
+      const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      const finish = assembler?.finish
+      if (finish?.kind === 'error' || finish?.kind === 'aborted' || typeof assembler?.blocks !== 'function') return undefined
+      const brief = take(assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n').trim(), room, false).trim()
+      if (brief === '') return undefined
+      return joinPrompt([brief, newest])
+    } catch (error) {
+      if (signal?.aborted) throw error
+      rt.warn('ds-bot: image prompt not compressed: %s', error)
+      return undefined
+    }
+  }
+
   // Direct GPT Image models use the Images API, not a chat model with an image tool.
   ctx.on('llm/stream', (options, next) => {
     if (!IMAGE_MODEL.test(options.model ?? '') || options.sessionId === undefined || options.purpose !== undefined || rt.ownRequest(options)) return next()
@@ -307,7 +421,11 @@ export function install(rt) {
         }
         const key = (await ctx.get('credentials').resolve(keyRef))?.value
         if (typeof key !== 'string' || key === '') throw new Error(`Image API key unavailable for ${options.provider}`)
-        const prompt = imageModelPrompt(options)
+        const { system, turns } = imagePromptParts(options)
+        const whole = joinPrompt([system, ...turns])
+        let prompt = whole.length > IMAGE_PROMPT_MAX ? await compressBrief(system, turns, options.sessionId, signal) : whole
+        if (prompt === undefined || prompt === '') prompt = fitImagePrompt(system, turns)
+        if (prompt.length > IMAGE_PROMPT_MAX) prompt = take(prompt, IMAGE_PROMPT_MAX, true)
         if (prompt === '') throw new Error('An image prompt is required')
         const response = await fetch(`${baseURL}/images/generations`, {
           method: 'POST',
