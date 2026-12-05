@@ -5,14 +5,18 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { carryPrefixReusableCompaction } from './cache-prefix.js'
 import { OCR_CACHE_MAX, OCR_PROMPT, OCR_RETRY_MS, OCR_TIMEOUT_MS } from './constants.js'
 import { replaceFile } from './files.js'
 import { assembleLlmStream } from './models.js'
 import { splitRef } from './text.js'
 
 const IMAGE_MODEL = /^gpt-image(?:-|$)/i
-// The Images API rejects `prompt` above this many characters.
+// GPT Image rejects a prompt over 32,000 characters with a generic HTTP 400.
 const IMAGE_PROMPT_MAX = 32_000
+// A high-quality image often takes longer than two minutes.
+const IMAGE_TIMEOUT_MS = 300_000
+const IMAGE_BYTES_MAX = 30 * 1024 * 1024
 // How much of an overlong conversation a text model is asked to compress. The
 // newest turn stays out of this and is appended afterwards, word for word.
 const IMAGE_COMPRESS_INPUT = 80_000
@@ -24,12 +28,19 @@ const COMPRESS_TASK = [
   'Write in the same language as the user. Output only the brief, as short plain prose, with no preface.',
 ].join(' ')
 
+// Session notes the harness inserts as user text. They are not a picture description,
+// and the skills catalog alone is long enough to crowd out the user's request.
+function harnessAside(text) {
+  return text.startsWith('<system-reminder>') || text.startsWith('Time sampled while preparing')
+}
+
 /** Prompt text for an image model. Chat history stays text; image bytes are not replayed.
- *  The newest turn is the drawing request, so it is kept and older turns are dropped
- *  until the text fits the API limit. The image turn compresses before it uses this. */
+ *  A system prompt that does not fit beside the newest turn is the harness manual and is
+ *  left out. The newest turn is the drawing request, so it is kept and older turns are
+ *  dropped until the text fits the API limit. The image turn compresses before it uses this. */
 export function imageModelPrompt(options) {
   const { system, turns } = imagePromptParts(options)
-  return fitImagePrompt(system, turns)
+  return fitImagePrompt(systemForPrompt(system, turns), turns)
 }
 
 function imagePromptParts(options) {
@@ -46,11 +57,20 @@ function imagePromptParts(options) {
       }
     }
     const text = texts.join('\n').trim()
-    if (text === '') continue
+    if (text === '' || (message.role === 'user' && harnessAside(text))) continue
     const speaker = message.role === 'assistant' ? '助手' : message.role === 'user' ? '用户' : message.role
     turns.push(`${speaker}：${text}`)
   }
   return { system, turns }
+}
+
+// The harness system prompt is the whole agent manual. A short persona still fits
+// beside the newest turn and stays; one that does not is left out.
+function systemForPrompt(system, turns) {
+  const newest = turns.at(-1) ?? ''
+  const gap = newest === '' ? 0 : PROMPT_GAP.length
+  if (system === '' || system.length + gap + newest.length > IMAGE_PROMPT_MAX) return ''
+  return system
 }
 
 function take(text, max, fromEnd) {
@@ -71,10 +91,9 @@ function fitImagePrompt(system, turns, max = IMAGE_PROMPT_MAX) {
   if (system !== '') {
     const between = newest === '' ? 0 : PROMPT_GAP.length
     const budget = room - between
-    if (budget > 0) {
-      const head = take(system, budget, false)
-      parts.push(head)
-      room -= head.length + between
+    if (budget > 0 && system.length <= budget) {
+      parts.push(system)
+      room -= system.length + between
     }
   }
   const earlier = []
@@ -98,6 +117,117 @@ export function imageReplyText(caption, filePath) {
   if (typeof caption === 'string' && caption.trim() !== '') lines.push(caption.trim())
   lines.push(`![Image](<${shown}>)`)
   return lines.join('\n\n')
+}
+
+function imageExtension(bytes) {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'jpg'
+  if (bytes.length >= 6 && (bytes.toString('ascii', 0, 6) === 'GIF87a' || bytes.toString('ascii', 0, 6) === 'GIF89a')) return 'gif'
+  if (bytes.length >= 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') return 'webp'
+  return undefined
+}
+
+// A gateway may put the picture in b64_json, in a URL, or in a data URL. Official
+// GPT Image uses base64; several OpenAI-compatible relays return a link instead.
+function imageString(value) {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  if (text === '') return undefined
+  const data = /^data:(?:image\/[a-z0-9.+-]+)?;base64,([a-z0-9+/=\s]+)$/i.exec(text)
+  if (data) return { base64: data[1].replace(/\s+/g, '') }
+  if (/^https?:\/\//i.test(text)) return { url: text }
+  const markdown = /!\[[^\]]*\]\((https?:\/\/[^)\s]+|data:image\/[^)\s]+)\)/i.exec(text)
+  if (markdown) return imageString(markdown[1])
+  return undefined
+}
+
+function imageItem(item) {
+  if (typeof item === 'string') return imageString(item)
+  if (!item || typeof item !== 'object') return undefined
+  const caption = typeof item.revised_prompt === 'string' ? item.revised_prompt : undefined
+  for (const key of ['b64_json', 'b64', 'base64']) {
+    if (typeof item[key] !== 'string' || item[key].trim() === '') continue
+    const packed = imageString(item[key])
+    if (packed?.url) return { ...packed, caption }
+    const base64 = (packed?.base64 ?? item[key]).replace(/\s+/g, '')
+    if (base64 !== '') return { base64, caption }
+  }
+  for (const key of ['url', 'image']) {
+    const found = imageString(typeof item[key] === 'string' ? item[key] : item[key]?.url)
+    if (found) return { ...found, caption }
+  }
+  const part = imageString(item.image_url?.url ?? (typeof item.image_url === 'string' ? item.image_url : undefined))
+  if (part) return { ...part, caption }
+  return undefined
+}
+
+function imagesFromPayload(payload) {
+  const found = []
+  const add = item => {
+    const image = imageItem(item)
+    if (image) found.push(image)
+  }
+  if (!payload || typeof payload !== 'object') return found
+  for (const key of ['data', 'images', 'output']) {
+    if (Array.isArray(payload[key])) payload[key].forEach(add)
+  }
+  if (found.length === 0) add(payload)
+  if (found.length > 0) return found
+  const content = payload.choices?.[0]?.message?.content
+  if (typeof content === 'string') add(content)
+  else if (Array.isArray(content)) content.forEach(add)
+  return found
+}
+
+function parseImageBody(text, contentType) {
+  const trimmed = text.trim()
+  if (trimmed === '') return undefined
+  try { return JSON.parse(trimmed) } catch { /* a relay may stream the image event */ }
+  if (!/event-stream/i.test(contentType) && !trimmed.startsWith('data:') && !trimmed.startsWith('event:')) return undefined
+  let last
+  for (const block of trimmed.replace(/\r\n?/g, '\n').split(/\n\n+/)) {
+    const data = block.split(/\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
+    if (data === '' || data === '[DONE]') continue
+    try {
+      const payload = JSON.parse(data)
+      if (imagesFromPayload(payload).length > 0) last = payload
+    } catch { /* ignore a non-image event */ }
+  }
+  return last
+}
+
+async function readImageBody(response, limit) {
+  const tooLarge = () => Object.assign(new Error('Image API response is too large'), response.ok ? {} : { status: response.status })
+  if (Number(response.headers.get('content-length')) > limit) {
+    await response.body?.cancel()
+    throw tooLarge()
+  }
+  const chunks = []
+  let size = 0
+  // Exiting the async iterator cancels the stream, including chunked responses.
+  for await (const chunk of response.body ?? []) {
+    size += chunk.byteLength
+    if (size > limit) throw tooLarge()
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks, size)
+}
+
+async function downloadImage(url, { baseURL, key, signal, limit }) {
+  let target
+  try { target = new URL(url) } catch { throw new Error('Image API returned no image') }
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') throw new Error('Image API returned no image')
+  let origin
+  try { origin = new URL(baseURL) } catch { origin = undefined }
+  const headers = target.protocol === 'https:' && target.origin === origin?.origin && key ? { Authorization: `Bearer ${key}` } : {}
+  const response = await fetch(target.href, { signal, headers, redirect: 'follow' })
+  if (!response.ok) {
+    await response.body?.cancel()
+    throw Object.assign(new Error(`Image download failed (${response.status})`), { status: response.status })
+  }
+  const bytes = await readImageBody(response, limit)
+  if (imageExtension(bytes) === undefined) throw new Error('Image API returned no image')
+  return bytes
 }
 
 export function offloadTargets(session, beforeSeq) {
@@ -127,14 +257,41 @@ export function install(rt) {
   const ocrPath = join(home, 'ocr.json')
   let ocrCache = null
   let ocrWriting = Promise.resolve()
+  const OCR_FAILED_MAX = 500
   const ocrPending = new Map()
   const ocrFailed = new Map()
+  const checkedSessions = new WeakSet()
+  const sessionsWithImages = new Set()
+  let closed = false
+
+  const noteOcrFailed = (id) => {
+    const now = Date.now()
+    if (ocrFailed.size >= OCR_FAILED_MAX) {
+      for (const [key, entry] of ocrFailed) {
+        if (now - entry.at >= OCR_RETRY_MS) ocrFailed.delete(key)
+      }
+      while (ocrFailed.size >= OCR_FAILED_MAX) ocrFailed.delete(ocrFailed.keys().next().value)
+    }
+    if (ocrFailed.has(id)) ocrFailed.delete(id)
+    ocrFailed.set(id, { at: now })
+  }
 
   const liveImages = message => Array.isArray(message?.content)
     && message.content.some(block => block?.type === 'image' && !block.offloaded)
 
   const liveFiles = message => Array.isArray(message?.content)
     && message.content.some(block => block?.type === 'file')
+
+  const eventHasLiveImage = (session, event) => {
+    if (event?.type !== 'user/message' && event?.type !== 'tool/result') return false
+    const direct = event.type === 'user/message' ? event.data?.content : event.data?.message?.content
+    if (Array.isArray(direct)) return direct.some(block => block?.type === 'image' && block.offloaded !== true)
+    try {
+      return liveImages(session?.deriveEventMessage?.(event))
+    } catch {
+      return true
+    }
+  }
 
   async function readsImages(provider, model) {
     if (textOnlyModels.has(`${provider}/${model}`)) return false
@@ -207,7 +364,10 @@ export function install(rt) {
     const id = String(attachment.attachmentId)
     if (ocrCache.has(id)) return ocrCache.get(id)
     const failed = ocrFailed.get(id)
-    if (failed && Date.now() - failed.at < OCR_RETRY_MS) return null
+    if (failed) {
+      if (Date.now() - failed.at < OCR_RETRY_MS) return null
+      ocrFailed.delete(id)
+    }
     if (!ocrPending.has(id)) {
       ocrPending.set(id, readImage(attachment, sessionId).then((reading) => {
         ocrCache.set(id, reading)
@@ -216,7 +376,7 @@ export function install(rt) {
         return reading
       }, (error) => {
         rt.warn('ds-bot: could not read image %s: %s', id, error)
-        ocrFailed.set(id, { at: Date.now() })
+        noteOcrFailed(id)
         return null
       }).finally(() => ocrPending.delete(id)))
     }
@@ -409,7 +569,7 @@ export function install(rt) {
     if (!IMAGE_MODEL.test(options.model ?? '') || options.sessionId === undefined || options.purpose !== undefined || rt.ownRequest(options)) return next()
     return (async function* imageModelTurn() {
       const empty = { inputTokens: 0, outputTokens: 0 }
-      const timeout = AbortSignal.timeout(120000)
+      const timeout = AbortSignal.timeout(IMAGE_TIMEOUT_MS)
       const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
       try {
         signal.throwIfAborted()
@@ -422,9 +582,10 @@ export function install(rt) {
         const key = (await ctx.get('credentials').resolve(keyRef))?.value
         if (typeof key !== 'string' || key === '') throw new Error(`Image API key unavailable for ${options.provider}`)
         const { system, turns } = imagePromptParts(options)
-        const whole = joinPrompt([system, ...turns])
-        let prompt = whole.length > IMAGE_PROMPT_MAX ? await compressBrief(system, turns, options.sessionId, signal) : whole
-        if (prompt === undefined || prompt === '') prompt = fitImagePrompt(system, turns)
+        const kept = systemForPrompt(system, turns)
+        const whole = joinPrompt([kept, ...turns])
+        let prompt = whole.length > IMAGE_PROMPT_MAX ? await compressBrief(kept, turns, options.sessionId, signal) : whole
+        if (prompt === undefined || prompt === '') prompt = fitImagePrompt(kept, turns)
         if (prompt.length > IMAGE_PROMPT_MAX) prompt = take(prompt, IMAGE_PROMPT_MAX, true)
         if (prompt === '') throw new Error('An image prompt is required')
         const response = await fetch(`${baseURL}/images/generations`, {
@@ -433,25 +594,50 @@ export function install(rt) {
           body: JSON.stringify({ model: options.model, prompt, output_format: 'png' }),
           signal,
         })
-        const raw = await response.text()
-        let payload
-        try { payload = JSON.parse(raw) } catch { payload = undefined }
         if (!response.ok) {
+          const raw = (await readImageBody(response, IMAGE_BYTES_MAX)).toString('utf8')
+          let payload
+          try { payload = JSON.parse(raw) } catch { payload = undefined }
           const message = payload?.error?.message ?? payload?.message ?? raw.slice(0, 300)
           throw Object.assign(new Error(String(message).replaceAll(key, '<redacted>')), { status: response.status })
         }
-        const image = payload?.data?.[0]
-        const encoded = image?.b64_json
-        if (typeof encoded !== 'string' || !encoded.length) throw new Error('Image API returned no image')
+        const body = await readImageBody(response, IMAGE_BYTES_MAX)
+        const contentType = response.headers.get('content-type') ?? ''
+        let pictures
+        let usage = {}
+        // Some relays answer with the image bytes, or with a URL, instead of b64_json.
+        if (imageExtension(body) && !/json|event-stream/i.test(contentType)) {
+          pictures = [{ bytes: body }]
+        } else {
+          const payload = parseImageBody(body.toString('utf8'), contentType)
+          usage = payload?.usage ?? {}
+          const found = imagesFromPayload(payload)
+          if (found.length === 0) throw new Error('Image API returned no image')
+          pictures = []
+          let remaining = IMAGE_BYTES_MAX
+          for (const item of found) {
+            const bytes = item.base64 ? Buffer.from(item.base64, 'base64') : await downloadImage(item.url, { baseURL, key, signal, limit: remaining })
+            if (bytes.length === 0) continue
+            if (bytes.length > remaining) throw new Error('Image API response is too large')
+            remaining -= bytes.length
+            pictures.push({ bytes, caption: item.caption })
+          }
+          if (pictures.length === 0) throw new Error('Image API returned no image')
+        }
         signal.throwIfAborted()
         const session = ctx.sessions?.get?.(options.sessionId)
         const cwd = session?.header?.cwd
         const dir = typeof cwd === 'string' && cwd !== '' ? join(cwd, 'generated-images') : join(home, 'generated-images')
-        const file = join(dir, `${randomUUID()}.png`)
         await mkdir(dir, { recursive: true })
-        await writeFile(file, Buffer.from(encoded, 'base64'), { signal })
-        const text = imageReplyText(image.revised_prompt, file)
-        const usage = payload?.usage ?? {}
+        const files = []
+        let caption
+        for (const picture of pictures) {
+          if (caption === undefined && picture.caption) caption = picture.caption
+          const file = join(dir, `${randomUUID()}.${imageExtension(picture.bytes) ?? 'png'}`)
+          await writeFile(file, picture.bytes, { signal })
+          files.push(file)
+        }
+        const text = [caption, ...files.map(file => imageReplyText('', file))].filter(line => typeof line === 'string' && line.trim() !== '').join('\n\n')
         const cached = usage.input_tokens_details?.cached_tokens ?? 0
         const inputTokens = Math.max(0, (usage.input_tokens ?? 0) - cached)
         const outputTokens = usage.output_tokens ?? 0
@@ -490,7 +676,7 @@ export function install(rt) {
 
   ctx.on('llm/stream', (options, next) => {
     const incoming = options.messages ?? []
-    if (options.sessionId === undefined || rt.ownRequest(options) || !(incoming.some(liveImages) || incoming.some(liveFiles))) return next()
+    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || rt.ownRequest(options) || !(incoming.some(liveImages) || incoming.some(liveFiles))) return next()
     return (async function* imagesAsTextOrPass() {
       await rt.load()
       const hinted = withFileHints(incoming, isTeamSession(options.sessionId))
@@ -498,30 +684,128 @@ export function install(rt) {
       // file blocks are already followed by their hints and its converted
       // images are text, so this listener lets that request through untouched.
       if (rt.roomOf(options.sessionId) !== undefined || await readsImages(options.provider, options.model) || !hinted.some(liveImages)) {
-        yield* hinted === incoming ? next() : ctx.llm.stream({ ...options, messages: hinted })
+        yield* hinted === incoming ? next() : ctx.llm.stream(carryPrefixReusableCompaction(options, { ...options, messages: hinted }))
         return
       }
-      yield* ctx.llm.stream({ ...options, messages: await withImagesAsText(hinted, options.sessionId) })
+      yield* ctx.llm.stream(carryPrefixReusableCompaction(options, { ...options, messages: await withImagesAsText(hinted, options.sessionId) }))
     })()
   })
 
+  ctx.on('session/event', (session, event) => {
+    const id = session?.id
+    if (typeof id === 'string' && eventHasLiveImage(session, event)) sessionsWithImages.add(id)
+  })
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    if (agent?.session) checkedSessions.delete(agent.session)
+    const id = agent?.session?.id ?? agent?.id
+    if (typeof id === 'string') sessionsWithImages.delete(id)
+  })
+  rt.onSessionReleased?.((id, { agent } = {}) => {
+    const session = agent?.session ?? ctx.get?.('sessions')?.get?.(id)
+    if (session) checkedSessions.delete(session)
+    sessionsWithImages.delete(id)
+  })
+
+  const lastTurnEnd = (session) => {
+    if (typeof session?.eventAt !== 'function') return undefined
+    const latest = (session.seq ?? 0) - 1
+    if (!Number.isInteger(latest) || latest < 0) return undefined
+    const floor = Math.max(0, latest - 199)
+    for (let seq = latest; seq >= floor; seq -= 1) {
+      const event = session.eventAt(seq)
+      if (event?.type === 'turn/end') return event
+    }
+    return undefined
+  }
+
+  const isFailedOrAbortedTurn = (session) => {
+    const kind = lastTurnEnd(session)?.data?.reason?.kind
+    return kind === 'error' || kind === 'aborted'
+  }
+
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle' || !agent?.session || !rt.isBotSession(agent.id) || rt.readOnly() !== undefined) return
-    const beforeSeq = agent.session.seq
+    const session = agent.session
+    const sessionId = session.id ?? agent.id
+    if (checkedSessions.has(session) && !sessionsWithImages.has(sessionId)) return
+    const blockedBeforeLock = () => (
+      rt.isSwitchingPart?.(sessionId) === true
+      || rt.isCheckingContext?.(sessionId) === true
+      || rt.isCompactingPart?.(sessionId) === true
+      || (agent.status !== undefined && agent.status !== 'idle')
+      || isFailedOrAbortedTurn(session)
+    )
+    if (blockedBeforeLock()) {
+      sessionsWithImages.add(sessionId)
+      return
+    }
+    const beforeSeq = session.seq
+    sessionsWithImages.delete(sessionId)
     setImmediate(() => {
       void (async () => {
+        let entered = false
+        let maintenanceSignal
+        const runOffload = async (signal) => {
+          entered = true
+          maintenanceSignal = signal
+          if (closed) return
+          if (
+            signal?.aborted
+            || rt.isSwitchingPart?.(sessionId) === true
+            || rt.isCheckingContext?.(sessionId) === true
+            || rt.isCompactingPart?.(sessionId) === true
+            || isFailedOrAbortedTurn(session)
+          ) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
+          const targets = offloadTargets(session, beforeSeq)
+          if (targets.length === 0) {
+            checkedSessions.add(session)
+            return
+          }
+          session.append('image/offload', { targets })
+          await ctx.sessions.flush(session)
+          checkedSessions.add(session)
+        }
         try {
+          if (closed) return
           if (!ctx.sessions.messageProjections.some(projection => projection.type === 'image/offload')) return
-          const targets = offloadTargets(agent.session, beforeSeq)
-          if (targets.length === 0) return
-          agent.session.append('image/offload', { targets })
-          await ctx.sessions.flush(agent.session)
+          if (blockedBeforeLock()) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
+          // Pre-check read-only before acquiring `runMaintenance` so text-only or
+          // already-offloaded sessions never contend with idle context checks.
+          if (offloadTargets(session, beforeSeq).length === 0) {
+            checkedSessions.add(session)
+            return
+          }
+          if (typeof agent.runMaintenance === 'function') {
+            await agent.runMaintenance(runOffload)
+          } else {
+            await runOffload(undefined)
+          }
         } catch (error) {
+          if (!closed) sessionsWithImages.add(sessionId)
+          if (
+            typeof agent.runMaintenance === 'function'
+            && (!entered || maintenanceSignal?.aborted || error?.code === 'busy' || error?.code === 'cancelled' || error?.name === 'AbortError')
+          ) {
+            return
+          }
           rt.warn('ds-bot: old images for %s not offloaded: %s', agent.id, error)
         }
       })()
     })
   })
+
+  ctx.effect?.(() => () => {
+    closed = true
+    sessionsWithImages.clear()
+    ocrFailed.clear()
+  }, 'ds-bot: images cleanup')
 
   Object.assign(rt, { imagesForGroup })
 }

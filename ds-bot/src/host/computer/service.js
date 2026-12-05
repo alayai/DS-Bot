@@ -1,3 +1,4 @@
+import { isActiveTask, taskOfSession } from '../threads.js'
 import { desktopPolicy } from '../../../computer-runtime/broker/policy.mjs'
 import { checkTransfer, CHUNK_SIZE } from '../../shared/computer-files.js'
 import { DEFAULT_RESOURCE_LIMITS, resourceLimits, resourceWarnings } from '../../shared/computer-resources.js'
@@ -5,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { checkActions, checkBrowserAction, checkFrame, checkId, checkProvider, refused } from './contract.js'
 import { createComputerStore } from './store.js'
+import { groupResources, pendingGroupClose } from './group-resources.js'
 import { createLeases } from './desktop-leases.js'
 import { contextFile, fileBytes, fileName } from './artifacts.js'
 import { createDesktopTasks } from './tasks.js'
@@ -58,11 +60,13 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     if (rt.readOnly() !== undefined) throw refused('read-only', 'This host does not own the Bot team.')
   }
   const store = createComputerStore(join(rt.home, 'computers', 'registry.json'), { writable })
+  rt.desktopRegistry = store
   const limits = () => ({ ...defaults, ...store.snapshot()?.limits })
   async function ready(allowRecovery = false) {
     await rt.load()
     writable()
     if (!initializing) initializing = (async () => {
+      await pendingGroupClose(rt)
       const state = await store.load()
       // A previous host may have died after sending input but before saving a receipt.
       if (Object.values(state.operations).some(operation => operation.outcome === 'pending')) {
@@ -79,7 +83,7 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
             const replacing = Boolean(record.runtimeImage)
             const retained = record.homeRevision || record.previousHomes?.length || state.lifecycle?.[record.id]
               || Object.values(state.checkpoints ?? {}).some(item => item.computerId === record.id)
-            if (replacing && retained) compatible(record)
+            if (replacing && (retained || record.ownerKind === 'room')) compatible(record)
             // Removing the pin is only for a read-only provenance query, never for dispatch.
             const inspected = await provider.inspect({ ...record, runtimeImage: undefined })
             const empty = inspected.phase === 'stopped' && inspected.homeExists === false && !retained
@@ -140,6 +144,31 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     compatible(record)
     return record
   }
+  function memberRoom(who) {
+    const taskOwner = rt.taskOwners?.get(who.sessionId)
+    if (taskOwner) {
+      const task = taskOfSession(rt.botOf(who.botId), who.sessionId)
+      if (!isActiveTask(task) || task.id !== taskOwner.taskId || task.roomId !== taskOwner.roomId || !task.resourceId) throw refused('owner-denied', 'This task has no active group desktop assignment.')
+    }
+    const group = rt.groupOwners.get(who.sessionId) ?? taskOwner
+    if (!group?.roomId || group.botId !== who.botId || rt.botOf(who.botId)?.private || !rt.roomOf(group.roomId)?.members.includes(who.botId)) throw refused('owner-denied', 'Only current group members may use a group desktop.')
+    return group.roomId
+  }
+  async function resolveFor(who, resourceId) {
+    const task = taskOfSession(rt.botOf(who.botId), who.sessionId)
+    if (task?.resourceId && resourceId !== task.resourceId) throw refused('owner-denied', 'Select the group desktop assigned to this task.')
+    if (resourceId === undefined) return assigned(who.botId)
+    return groups.get(await store.load(), memberRoom(who), resourceId)
+  }
+  async function memberResources(exec) {
+    await ready()
+    const who = owner(exec)
+    const id = memberRoom(who)
+    const { resources } = await groups.list(id)
+    if (owner(exec).turnId !== who.turnId || memberRoom(who) !== id) throw refused('owner-denied', 'Group membership changed.')
+    const task = taskOfSession(rt.botOf(who.botId), who.sessionId)
+    return task ? resources.filter(r => r.id === task.resourceId) : resources
+  }
   function invalidate(id, keepViewers = false) {
     frames.delete(id)
     held.delete(id)
@@ -159,6 +188,7 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     writable()
     operational()
     if (store.snapshot()?.lifecycle?.[record.id]) throw refused('recovery-required', 'Finish storage recovery before using this desktop.')
+    if (record.stopPending) throw refused('busy', 'Wait for the pending desktop stop to finish.')
     if (record.grant === 'off') throw refused('off', 'This desktop is disabled. Its files are retained.')
     if (controls.get(record.id) && controls.get(record.id) !== 'none') {
       throw refused('human-control', 'Automatic observation and input are paused. Wait for the user to give back control.')
@@ -167,7 +197,7 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
   async function stillOwns(record, who) {
     writable()
     tasks.guard(who)
-    const current = await assigned(who.botId)
+    const current = await resolveFor(who, record.ownerKind === 'room' ? record.id : undefined)
     if (current.id !== record.id || current.generation !== record.generation) throw refused('stale-generation', 'The assigned desktop changed.')
     if (!rt.isBotSession(who.sessionId) || rt.selfOf(who.sessionId) !== who.botId || rt.live.get(who.sessionId)?.turn !== who.turnId) {
       throw refused('owner-denied', 'The original Bot turn is no longer running.')
@@ -194,12 +224,16 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     })
     return entry.promise
   }
-  async function barrier(record, state = 'blocked', keepViewers = false) {
+  function block(record, state = 'blocked', keepViewers = false) {
     controls.set(record.id, state)
     humans.delete(record.id)
     invalidate(record.id, keepViewers)
     const pending = active.get(record.id)
     pending?.controller.abort()
+    return pending
+  }
+  async function barrier(record, state = 'blocked', keepViewers = false) {
+    const pending = block(record, state, keepViewers)
     try {
       await provider.revoke(record)
       await pending?.promise.catch(() => {})
@@ -231,6 +265,20 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
   const portable = createPortableBackups({ directory: join(rt.home, 'computers', 'portable'), ready, assigned, run: storage, limits, supported: () => provider.portableSupported === true,
     measure: typeof provider.diagnostics === 'function' ? async record => (await diagnostics({ botId: record.botId, expectedGeneration: record.generation })).storage.bytes : undefined })
   const storageJobs = createStorageJobs({ ready, assigned, run: storage, now: clock })
+  const keepRunning = r => r.retention === 'persistent' && r.desiredState === 'running' && !r.deleting
+  function recoveryImpact(state) {
+    const records = Object.values(state.computers)
+    const label = r => r.ownerKind === 'room' ? (rt.roomOf(r.roomId)?.name ?? r.roomId) + ' / ' + r.name : rt.botOf(r.botId)?.name ?? r.botId
+    return { keep: records.filter(keepRunning).map(label), stop: records.filter(r => !keepRunning(r)).map(label),
+      version: hash(records.map(r => [r.id, r.generation, keepRunning(r), label(r)])) }
+  }
+  function recoveryView(state) {
+    const disconnected = provider.connectionState?.() === 'disconnected'
+    return { ...recovery, supported: recoverySupported, disconnected,
+      ...(state && recoverySupported && (disconnected || recovery.status === 'failed') ? { impact: recoveryImpact(state) } : {}) }
+  }
+  const humanExpired = id => controls.get(id) === 'human' && (!humans.has(id) || humans.get(id).expires <= clock())
+  const groups = groupResources(rt, { store, provider, ready, limits, barrier, block, reserveRuntime, administration, controls, humanExpired, held, touched, now: clock, recoveryView, manageRecord: manageOnce })
   async function maintenance(work) {
     await ready()
     if (!provider.maintenance) throw refused('unavailable', 'Restart with the updated desktop runtime before cleanup.')
@@ -259,6 +307,7 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     const stored = await store.load()
     const computers = []
     for (const record of Object.values(stored.computers)) {
+      if (record.ownerKind === 'room') continue
       let phase = 'unavailable'
       let problem
       try {
@@ -278,12 +327,12 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
         storageJob: storageJobs.view(record.botId),
         previousHomes: record.previousHomes ?? [], recoveryPending: Boolean(stored.lifecycle?.[record.id]),
         provider: provider.kind, phase, ...(problem ? { problem } : {}), control: controls.get(record.id) ?? 'none',
-        humanExpired: controls.get(record.id) === 'human' && (!humans.has(record.id) || humans.get(record.id).expires <= clock()),
+        humanExpired: humanExpired(record.id),
         resources: measurements.get(record.id)?.generation === record.generation ? { ...measurements.get(record.id),
           warnings: resourceWarnings(measurements.get(record.id).storage, limits()) } : null,
       })
     }
-    return { passivePreview: typeof provider.preview === 'function', revision: stored.revision, computers, images: provider.images ?? [], limits: limits(), quotaBackend: provider.quotaBackend ?? null, storageAvailable: typeof provider.checkpoint === 'function', checkpoints: Object.values(stored.checkpoints ?? {}), handoffs: await handoffs.list(),
+    return { passivePreview: typeof provider.preview === 'function', revision: stored.revision, pendingGroupCleanup: groups.pending(stored), computers, images: provider.images ?? [], limits: limits(), quotaBackend: provider.quotaBackend ?? null, storageAvailable: typeof provider.checkpoint === 'function', checkpoints: Object.values(stored.checkpoints ?? {}), handoffs: await handoffs.list(),
       recovery: { ...recovery, supported: recoverySupported, disconnected: provider.connectionState?.() === 'disconnected' } }
   }
   async function drainOperations(operations, signal) {
@@ -305,7 +354,7 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
   }
   async function recoverService(records, operations, signal) {
     await store.update(draft => {
-      for (const record of records) draft.computers[record.id].humanPaused = true
+      for (const record of records) if (!keepRunning(record)) draft.computers[record.id].humanPaused = true
     })
     await drainOperations(operations, signal)
     writable()
@@ -318,6 +367,7 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
       signal.throwIfAborted()
       compatible(record)
       await provider.revoke(record, { signal })
+      if (keepRunning(record)) { recovery.completed++; continue }
       await provider.stop(record, { signal })
       await storageManager.reconcile(record)
       const current = (await store.load()).computers[record.id]
@@ -331,7 +381,7 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     await store.update(draft => {
       for (const record of records) {
         draft.computers[record.id].generation++
-        draft.computers[record.id].humanPaused = false
+        if (!keepRunning(record)) draft.computers[record.id].humanPaused = false
       }
       for (const item of Object.values(draft.operations)) if (item.outcome === 'pending') item.outcome = 'unknown'
       for (const item of Object.values(draft.handoffs ?? {})) {
@@ -339,7 +389,7 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
       }
     })
     for (const record of records) {
-      controls.set(record.id, 'none')
+      controls.set(record.id, keepRunning(record) && record.humanPaused ? 'human' : 'none')
       touched.set(record.id, clock())
     }
     recovery.status = 'completed'
@@ -349,11 +399,12 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     await ready(true)
     if (!recoverySupported) throw refused('unavailable', 'Restart DSH to recover this desktop bridge.')
     const stored = await store.load()
-    checkId(args.botId)
-    const record = Object.values(stored.computers).find(item => item.botId === args.botId && !item.archived)
-    if (!rt.botOf(args.botId) || !record) throw refused('owner-denied', 'Choose an assigned desktop.')
+    const record = args.resourceId !== undefined ? groups.get(stored, args.roomId, args.resourceId)
+      : Object.values(stored.computers).find(item => item.botId === checkId(args.botId) && !item.archived && rt.botOf(args.botId))
+    if (!record) throw refused('owner-denied', 'Choose an assigned desktop.')
     if (record.generation !== args.expectedGeneration) throw refused('stale-generation', 'The desktop binding changed. Refresh before recovering.')
     if (args.expectedRecovery !== recovery.version) throw refused('conflict', 'Desktop service recovery changed. Refresh before confirming.')
+    if (args.resourceId !== undefined && args.expectedImpact !== recoveryImpact(stored).version) throw refused('conflict', 'Affected desktops changed. Refresh before confirming recovery.')
     if (maintenanceBusy || recovery.status === 'running' || managing.size) throw refused('busy', 'A desktop management operation is still running.')
     const records = Object.values(stored.computers)
     const operations = [...active.values()]
@@ -432,12 +483,15 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
         if (!Number.isSafeInteger(disk.freeBytes) || disk.freeBytes < 0) throw refused('unavailable', 'Invalid engine disk measurement.')
         if (disk.freeBytes < limits().diskStopBytes) {
           for (const record of Object.values((await store.load()).computers)) {
-            if (managing.has(record.botId) || (await provider.inspect(record)).phase !== 'ready') continue
-            await administration(record.botId, async () => {
+            if (managing.has(record.botId ?? record.id) || (await provider.inspect(record)).phase !== 'ready') continue
+            await administration(record.botId ?? record.id, async () => {
               await tasks.interruptComputer(record.id)
+              if (record.ownerKind === 'room') await store.update(d => Object.assign(d.computers[record.id], {
+                desiredState: 'stopped', stopPending: true, diskProtection: { at: clock(), freeBytes: disk.freeBytes },
+              }))
               await barrier(record)
               await provider.stop(record)
-              await store.update(draft => { draft.computers[record.id].diskProtection = { at: clock(), freeBytes: disk.freeBytes }; draft.computers[record.id].humanPaused = false })
+              await store.update(draft => { delete draft.computers[record.id].stopPending; draft.computers[record.id].diskProtection = { at: clock(), freeBytes: disk.freeBytes }; draft.computers[record.id].humanPaused = false })
               controls.set(record.id, 'none')
             })
           }
@@ -445,7 +499,7 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
       }
       for (const record of Object.values((await store.load()).computers)) {
         if (closed) break
-        if (record.archived || active.has(record.id) || managing.has(record.botId)
+        if (record.ownerKind === 'room' || record.archived || active.has(record.id) || managing.has(record.botId ?? record.id)
           || store.snapshot()?.lifecycle?.[record.id]
           || (measurements.get(record.id)?.generation === record.generation && clock() - measurements.get(record.id).checkedAt < 60_000)) continue
         try { await diagnostics({ botId: record.botId, expectedGeneration: record.generation }, true) } catch {}
@@ -497,17 +551,18 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     controls.set(result.id, 'none')
     return result
   }
-  async function status(exec) {
+  async function status(exec, resourceId) {
     await ready()
     const who = owner(exec)
-    const record = await assigned(who.botId)
+    const record = await resolveFor(who, resourceId)
+    if (resourceId !== undefined) return (await memberResources(exec)).find(r => r.id === resourceId)
     const view = await state()
     return view.computers.find(item => item.id === record.id)
   }
-  async function observe(exec, browser = false) {
+  async function observe(exec, browser = false, resourceId) {
     await ready()
     const who = owner(exec)
-    const record = await assigned(who.botId)
+    const record = await resolveFor(who, resourceId)
     available(record)
     await vision(exec)
     return exclusive(record, exec.signal, async signal => {
@@ -553,10 +608,10 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
       return { text: JSON.stringify(observation), attachment }
     })
   }
-  async function act(args, exec, browser = false) {
+  async function act(args, exec, browser = false, resourceId = args.resourceId) {
     await ready()
     const who = owner(exec)
-    const record = await assigned(who.botId)
+    const record = await resolveFor(who, resourceId)
     available(record)
     if (record.grant !== 'operate') throw refused('policy-denied', 'The user granted observation only.')
     if (typeof exec.callId !== 'string' || !exec.callId) throw refused('invalid', 'A tool call id is required.')
@@ -654,14 +709,15 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
       return receipt({ id, ...result })
     })
   }
-  async function release(exec) {
+  async function release(exec, resourceId) {
     await ready()
     const who = owner(exec)
-    const record = await assigned(who.botId)
+    const record = await resolveFor(who, resourceId)
     available(record)
     const lease = held.get(record.id)
     if (lease && (lease.sessionId !== who.sessionId || lease.turnId !== who.turnId)) throw refused('busy', 'Another Session owns this desktop.')
-    return administration(who.botId, async () => {
+    return administration(record.botId ?? record.id, async () => {
+      await stillOwns(record, who)
       await barrier(record, 'blocked', true)
       controls.set(record.id, 'none')
       return { released: true }
@@ -671,7 +727,12 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     return administration('runtime-start', async () => {
       let running = 0, memoryMiB = desktopPolicy(record.policy).memoryMiB + (record.policy?.network === 'restricted' ? 128 : 0)
       const disk = await provider.diskSpace?.()
-      if (disk && (!Number.isSafeInteger(disk.freeBytes) || disk.freeBytes < limits().diskStopBytes)) throw refused('resource-limit', 'Engine disk space is below the protective stop level. Free space before starting a desktop.')
+      if (disk && (!Number.isSafeInteger(disk.freeBytes) || disk.freeBytes < limits().diskStopBytes)) {
+        if (record.ownerKind === 'room' && Number.isSafeInteger(disk.freeBytes) && disk.freeBytes >= 0) {
+          await store.update(d => Object.assign(d.computers[record.id], { desiredState: 'stopped', diskProtection: { at: clock(), freeBytes: disk.freeBytes } }))
+        }
+        throw refused('resource-limit', 'Engine disk space is below the protective stop level. Free space before starting a desktop.')
+      }
       const capacity = await provider.capacity?.()
       if (capacity && desktopPolicy(record.policy).cpu > capacity.cpu) throw refused('resource-limit', 'The requested CPU count exceeds the engine capacity.')
       for (const other of Object.values((await store.load()).computers)) {
@@ -688,9 +749,9 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     checkId(args.botId)
     return administration(args.botId, () => manageOnce(method, args))
   }
-  async function manageOnce(method, { botId, expectedGeneration, controlToken }) {
+  async function manageOnce(method, { botId, expectedGeneration, controlToken }, groupRecord) {
     await ready()
-    const record = await assigned(botId)
+    const record = groupRecord ?? await assigned(botId)
     if (record.generation !== expectedGeneration) throw refused('stale-generation', 'The desktop binding changed. Refresh before managing it.')
     let ticket
     if (method === 'takeover') {
@@ -711,6 +772,7 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
       if ((await store.load()).lifecycle?.[record.id]) throw refused('recovery-required', 'Finish storage recovery before starting this desktop.')
       writable()
       operational()
+      if (record.stopPending) throw refused('busy', 'Wait for the pending desktop stop to finish.')
       if (record.grant === 'off') throw refused('off', 'This desktop is disabled. Its files are retained.')
       // Blocked means revocation was not confirmed. The user can retry it here.
       // Human control stays until the user gives the desktop back or stops it.
@@ -736,11 +798,12 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
       })
       controls.set(record.id, 'none')
     } else throw refused('invalid', 'Unknown desktop operation.')
-    return { ...await state(), ...(ticket ? { controlToken: ticket.token } : {}) }
+    return { ...(groupRecord ? {} : await state()), ...(ticket ? { controlToken: ticket.token } : {}) }
   }
   function human(record, token) {
     writable()
     operational()
+    if (record.ownerKind === 'room' && groups.get(store.snapshot(), record.roomId, record.id).stopPending) throw refused('busy', 'Wait for the pending desktop stop to finish.')
     const ticket = humans.get(record.id)
     if (controls.get(record.id) !== 'human' || typeof token !== 'string'
       || ticket?.token !== token || ticket.expires <= clock()) {
@@ -750,8 +813,9 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
   }
   async function userRecord(args) {
     await ready()
-    const record = await assigned(args.botId)
+    const record = args.resourceId !== undefined ? groups.get(await store.load(), args.roomId, args.resourceId) : await assigned(args.botId)
     if (record.generation !== args.expectedGeneration) throw refused('stale-generation', 'The desktop binding changed. Refresh before managing it.')
+    if (record.stopPending) throw refused('busy', 'Wait for the pending desktop stop to finish.')
     if (record.grant === 'off') throw refused('off', 'Enable this desktop first.')
     return record
   }
@@ -791,7 +855,7 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     const interactive = args.controlToken !== undefined
     if (interactive) human(record, args.controlToken)
     if (typeof provider.openViewer !== 'function') throw refused('viewer-unavailable', 'Live desktop viewing is unavailable.')
-    if (managing.has(record.botId)) throw refused('busy', 'Desktop settings are changing.')
+    if (managing.has(record.botId ?? record.id)) throw refused('busy', 'Desktop settings are changing.')
     const current = viewers.get(record.id) ?? new Set()
     if (interactive && [...current].some(entry => entry.interactive)) throw refused('busy', 'Another live controller is still closing.')
     if (current.size >= 4) throw refused('busy', 'Too many desktop viewers.')
@@ -911,10 +975,10 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
       return value
     })
   }
-  async function modelFiles(method, args, exec) {
+  async function modelFiles(method, args, exec, resourceId = args.resourceId) {
     await ready()
     const who = owner(exec)
-    const record = await assigned(who.botId)
+    const record = await resolveFor(who, resourceId)
     available(record)
     if (typeof provider.files !== 'function') throw refused('unavailable', 'File transfer is unavailable.')
     if (!['list', 'import', 'export'].includes(method)) throw refused('invalid', 'Unknown file operation.')
@@ -1015,8 +1079,8 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     for (const record of Object.values((await store.load()).computers)) {
       if (held.get(record.id)?.sessionId !== sessionId) continue
       if (turnId !== undefined && held.get(record.id)?.turnId !== turnId) continue
-      if (managing.has(record.botId)) continue
-      await administration(record.botId, async () => {
+      if (managing.has(record.botId ?? record.id)) continue
+      await administration(record.botId ?? record.id, async () => {
         await barrier(record, 'blocked', true)
         controls.set(record.id, 'none')
       })
@@ -1027,14 +1091,15 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
     if (closed || !initializing || idleStopMs === 0 || ['running', 'failed'].includes(recovery.status)) return
     await ready()
     for (const record of Object.values((await store.load()).computers)) {
-      if (record.archived || held.has(record.id) || viewers.has(record.id) || active.has(record.id) || managing.has(record.botId)
+      if (record.deleting || record.retention === 'persistent' || record.archived || held.has(record.id) || viewers.has(record.id) || active.has(record.id) || managing.has(record.botId ?? record.id)
         || controls.get(record.id) !== 'none' || clock() - (touched.get(record.id) ?? clock()) < idleStopMs) continue
-      await administration(record.botId, async () => {
+      await administration(record.botId ?? record.id, async () => {
         // Block new leases before awaiting the provider; a polling viewer is active use.
         controls.set(record.id, 'blocked')
         try {
           await barrier(record)
           await provider.stop(record)
+          if (record.ownerKind === 'room') await store.update(d => { d.computers[record.id].desiredState = 'stopped' })
           touched.set(record.id, clock())
           controls.set(record.id, 'none')
         } catch { throw refused('recovery-required', 'Idle shutdown failed. Stop this desktop to recover.') }
@@ -1058,8 +1123,17 @@ export function createComputerService(rt, injectedProvider, { now, ttl } = {}) {
       }
       await store.flush()
     } finally {
+      if (rt.desktopRegistry === store) delete rt.desktopRegistry
       await provider.dispose?.()
     }
   }
-  return { state, tasks, portable, storageStart: storageJobs.start, storageCancel: storageJobs.cancel, maintenance, registerImage, diagnostics, setResourceLimits, sampleResources, reconnect, bind, status, observe, act, release, manage, preview, openViewer, humanAct, files, modelFiles, handoffs, archive, endTurn, storage, reapIdle, dispose }
+  function revokeMember(roomId, sessionId) {
+    for (const r of Object.values(store.snapshot()?.computers ?? {})) {
+      if (r.roomId !== roomId || held.get(r.id)?.sessionId !== sessionId) continue
+      active.get(r.id)?.controller.abort()
+      invalidate(r.id, true)
+      if (!managing.has(r.id)) void administration(r.id, async () => { await barrier(r); controls.set(r.id, 'none') }).catch(() => {})
+    }
+  }
+  return { groups, revokeMember, memberResources, state, tasks, portable, storageStart: storageJobs.start, storageCancel: storageJobs.cancel, maintenance, registerImage, diagnostics, setResourceLimits, sampleResources, reconnect, bind, status, observe, act, release, manage, preview, openViewer, humanAct, files, modelFiles, handoffs, archive, endTurn, storage, reapIdle, dispose }
 }

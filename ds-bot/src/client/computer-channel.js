@@ -53,7 +53,7 @@ export class ComputerChannel {
   }
   async open(botId, generation) {
     try {
-      const args = { botId, generation, ...(this.options.controlToken ? { controlToken: this.options.controlToken } : {}) }
+      const args = { ...(this.options.resourceId ? { roomId: this.options.roomId, resourceId: this.options.resourceId } : { botId }), generation, ...(this.options.controlToken ? { controlToken: this.options.controlToken } : {}) }
       const result = await (await this.request('open', args)).json()
       this.id = result.id
       this.interactive = result.interactive === true

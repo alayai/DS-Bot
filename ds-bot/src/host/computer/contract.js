@@ -1,5 +1,5 @@
 export const PROTOCOL_VERSION = 1
-export const TOOL_NAMES = ['computer_status', 'computer_observe', 'computer_act', 'computer_release', 'computer_request_takeover', 'computer_files', 'computer_import', 'computer_export', 'computer_task_update', 'computer_browser_observe', 'computer_browser_act']
+export const TOOL_NAMES = ['group_desktops', 'computer_status', 'computer_observe', 'computer_act', 'computer_release', 'computer_request_takeover', 'computer_files', 'computer_import', 'computer_export', 'computer_task_update', 'computer_browser_observe', 'computer_browser_act']
 
 export function checkBrowserAction(action) {
   const fields = { open: ['type', 'url'], click: ['type', 'ref'], fill: ['type', 'ref', 'text'], back: ['type'], switch: ['type', 'tab'] }

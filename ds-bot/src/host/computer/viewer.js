@@ -60,7 +60,7 @@ export function registerComputerViewer(rt, getComputer) {
           try {
             const computer = getComputer()
             if (!computer) return failure('unavailable')
-            const stream = await computer.openViewer({ botId: args.botId, expectedGeneration: args.generation,
+            const stream = await computer.openViewer({ ...(args.resourceId !== undefined ? { roomId: args.roomId, resourceId: args.resourceId } : { botId: args.botId }), expectedGeneration: args.generation,
               ...(args.controlToken !== undefined ? { controlToken: args.controlToken } : {}), signal: request.signal })
             if (disposed || request.signal.aborted) { stream.close(); return failure('closed') }
             session = { id: randomUUID(), stream, queue: [], bytes: 0, filter: readOnlyInput(stream.interactive === true), touched: Date.now(), closed: false }

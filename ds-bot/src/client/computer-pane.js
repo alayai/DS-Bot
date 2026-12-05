@@ -10,7 +10,8 @@ import { ComputerPortable } from './computer-portable.js'
 import { ComputerPolicy } from './computer-policy.js'
 import { ComputerUpdates } from './computer-updates.js'
 import { ComputerResources } from './computer-resources.js'
-const KEYS = ['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', 'Space']
+import { GROUP_DESKTOP_CSS } from './group-desktop-styles.js'
+import { desktopKeyboard } from './computer-keyboard.js'
 const PHASE = { ready: 'Running', stopped: 'Stopped', starting: 'Starting', error: 'Needs recovery', unavailable: 'Unavailable' }
 
 const SETUP_PHASE = {
@@ -376,6 +377,7 @@ export function ComputerView({ bot, actions, leaving }) {
     h('div', { className: 'bt-computer-head' }, h('strong', null, t('Private desktop')), h('span', { className: 'bt-chip' }, t(PHASE[record?.phase] ?? 'Not assigned'))),
     h(ComputerResources, { key: bot.id, state, record, busy: busy || leaving || serviceBlocked,
       save: (args, done) => run(async () => { await call('resource-limits', args); done() }),
+      retryCleanup: () => run(() => actions.computerCall('group-cleanup', {})),
       measure: () => run(async () => setDiagnostics(await call('diagnostics'))) }),
     h('p', { className: 'bt-muted' }, t('Linux container with open internet access. Other Bot tools still run with their existing permissions.')),
     h('label', { className: 'bt-computer-row' }, t('Bot access'),
@@ -466,12 +468,7 @@ export function ComputerView({ bot, actions, leaving }) {
       ? liveControl ? 'Live control: click the desktop to type or drag. Losing window focus pauses input.'
         : 'Control uses verified snapshots. The last image stays visible while the next one loads.'
       : streamFailed ? 'Live desktop streaming is unavailable. Showing PNG snapshots instead.' : 'Live desktop stream (read-only).')),
-    h('div', { className: 'bt-computer-row' },
-      h('select', { 'aria-label': t('Desktop key'), value: key, onChange: event => setKey(event.target.value) }, KEYS.map(value => h('option', { key: value, value }, value))),
-      button('Send key', () => input({ type: 'key', key }), !inputReady)),
-    h('form', { className: 'bt-computer-row', onSubmit: event => { event.preventDefault(); input({ type: 'text', text }) } },
-      h('input', { value: text, maxLength: 4000, 'aria-label': t('Text to type'), placeholder: t('Text to type'), onChange: event => setText(event.target.value), autoComplete: 'off' }),
-      h('button', { type: 'submit', className: 'bt-soft bt-soft-sm', disabled: !inputReady || !text }, t('Type text'))),
+    desktopKeyboard({ key, setKey, text, setText, input, inputReady, button }),
     state?.storageAvailable ? h('section', { className: 'bt-computer-help', 'aria-label': t('Desktop recovery') },
       h('strong', null, t('Desktop recovery')),
       record?.recoveryPending && !storageRunning ? h('div', { className: 'bt-computer-row', role: 'status' },
@@ -568,7 +565,7 @@ export function ComputerView({ bot, actions, leaving }) {
       button('Delete file', () => askDeleteFile(file), !owned || !ready || !file.version))))
 }
 
-export const COMPUTER_CSS = `
+export const COMPUTER_CSS = `${GROUP_DESKTOP_CSS}
 .bt-computer{display:flex;flex-direction:column;gap:12px;overflow:auto;padding:16px;min-height:0;font-size:13px;line-height:18px;color:var(--bt-ink)}
 .bt-computer p{margin:0}
 .bt-computer-help{display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--bt-line);border-radius:12px;overflow-wrap:anywhere}

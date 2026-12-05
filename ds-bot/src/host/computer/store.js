@@ -9,10 +9,19 @@ import { resourceLimits } from '../../shared/computer-resources.js'
 const empty = () => ({ version: 1, revision: 0, computers: {}, operations: {} })
 
 function validate(value) {
-  if (!value || value.version !== 1 || !Number.isSafeInteger(value.revision) || value.revision < 0
+  if (!value || ![1, 2].includes(value.version) || !Number.isSafeInteger(value.revision) || value.revision < 0
     || !value.computers || Array.isArray(value.computers) || typeof value.computers !== 'object'
     || !value.operations || Array.isArray(value.operations) || typeof value.operations !== 'object') {
     throw refused('store-invalid', 'Computer metadata is invalid; it has not been overwritten.')
+  }
+  if (value.version === 2 && (!/^[a-f0-9-]{36}$/.test(value.teamKey) || !Array.isArray(value.closedRooms)
+    || !value.groupRequests || typeof value.groupRequests !== 'object' || Array.isArray(value.groupRequests))) throw refused('store-invalid', 'Invalid group desktop journal.')
+  if (value.version === 2) {
+    for (const id of value.closedRooms) checkId(id)
+    for (const [key, receipt] of Object.entries(value.groupRequests)) {
+      if (!/^[a-f0-9]{64}$/.test(key) || !/^cmp_[a-f0-9-]{36}$/.test(receipt?.id)
+        || (receipt.deleted !== true && !/^[a-f0-9]{64}$/.test(receipt.signature))) throw refused('store-invalid', 'Invalid group desktop receipt.')
+    }
   }
   if (value.tasks !== undefined) validateTasks(value.tasks, value.computers)
   if (value.storageClaims !== undefined && (!value.storageClaims || Array.isArray(value.storageClaims)
@@ -24,7 +33,10 @@ function validate(value) {
   }
   for (const [id, record] of Object.entries(value.computers)) {
     checkId(id)
-    if (record?.id !== id || !['off', 'observe', 'operate'].includes(record.grant)
+    if (record?.id !== id || !['bot', 'room'].includes(record.ownerKind ?? 'bot')
+      || (record.ownerKind === 'room' && (typeof record.roomId !== 'string' || !record.roomId))
+      || (record.ownerKind === 'bot' && record.roomId !== undefined)
+      || !['off', 'observe', 'operate'].includes(record.grant)
       || (record.homeQuotaBytes !== undefined && (!Number.isSafeInteger(record.homeQuotaBytes) || record.homeQuotaBytes < 1024 ** 3 || record.homeQuotaBytes > 1024 ** 4))
       || (record.approvalMode !== undefined && !['required', 'yolo'].includes(record.approvalMode))
       || !['assisted'].includes(record.executionPolicy) || !Number.isSafeInteger(record.generation) || record.generation < 1
@@ -35,7 +47,16 @@ function validate(value) {
       || typeof record.archived !== 'boolean' || (record.humanPaused !== undefined && typeof record.humanPaused !== 'boolean')) throw refused('store-invalid', 'Invalid Computer record.')
     if (record.diskProtection !== undefined && (!Number.isFinite(record.diskProtection?.at) || !Number.isSafeInteger(record.diskProtection?.freeBytes) || record.diskProtection.freeBytes < 0)) throw refused('store-invalid', 'Invalid disk protection record.')
     if (record.policy !== undefined) desktopPolicy(record.policy)
-    checkId(record.botId)
+    if (record.ownerKind === 'room') {
+      checkId(record.roomId)
+      if (value.version !== 2 || record.teamKey !== value.teamKey || record.botId !== undefined || !record.engineKey || !record.name
+        || ['deleting', 'stopPending', 'startPending', 'homeEstablished'].some(key => record[key] !== undefined && typeof record[key] !== 'boolean')
+        || !['normal', 'persistent'].includes(record.retention) || !['running', 'stopped'].includes(record.desiredState)) throw refused('store-invalid', 'Invalid group desktop owner.')
+    } else checkId(record.botId)
+    if (record.retention !== undefined && !['normal', 'persistent'].includes(record.retention)) throw refused('store-invalid', 'Invalid Computer retention policy.')
+    if (record.desiredState !== undefined && !['running', 'stopped'].includes(record.desiredState)) throw refused('store-invalid', 'Invalid Computer desired state.')
+    if (record.name !== undefined && (typeof record.name !== 'string' || record.name.length < 1 || record.name.length > 80)) throw refused('store-invalid', 'Invalid Computer name.')
+    if (record.description !== undefined && (typeof record.description !== 'string' || record.description.length > 500)) throw refused('store-invalid', 'Invalid Computer description.')
   }
   if (value.lifecycle !== undefined) {
     if (!value.lifecycle || typeof value.lifecycle !== 'object' || Array.isArray(value.lifecycle)) throw refused('store-invalid', 'Invalid storage recovery journal.')
@@ -85,8 +106,9 @@ function validate(value) {
   const owners = new Set()
   for (const record of Object.values(value.computers)) {
     if (!record.archived) {
-      if (owners.has(record.botId)) throw refused('store-invalid', 'Duplicate Computer ownership.')
-      owners.add(record.botId)
+      const owner = `${record.ownerKind ?? 'bot'}:${record.ownerKind === 'room' ? JSON.stringify([record.roomId, record.name.toLowerCase()]) : record.botId}`
+      if (owners.has(owner)) throw refused('store-invalid', 'Duplicate Computer ownership.')
+      owners.add(owner)
     }
   }
   for (const [id, record] of Object.entries(value.operations)) {
@@ -151,5 +173,5 @@ export function createComputerStore(path, { writable }) {
     writing = work.catch(() => {})
     return work
   }
-  return { load, update, snapshot: () => state ? structuredClone(state) : undefined, flush: () => writing }
+  return { path, load, update, snapshot: () => state ? structuredClone(state) : undefined, flush: () => writing }
 }

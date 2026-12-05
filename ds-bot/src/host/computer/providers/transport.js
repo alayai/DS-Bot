@@ -17,7 +17,9 @@ export function brokerLaunch({ entrypoint, image, images = [], wsl, native, engi
       || !posix.isAbsolute(entrypoint ?? '') || [wsl.node, entrypoint].some(value => /[\x00-\x1f]/.test(value))) {
       throw refused('provider-unavailable', 'Windows Computers require a WSL distribution and absolute Linux Node and Broker paths.')
     }
-    return { command: 'wsl.exe', args: ['--distribution', wsl.distribution, '--exec', wsl.node, entrypoint, image, '--stdio', ...extra] }
+    const systemDir = process.arch === 'ia32' && process.env.PROCESSOR_ARCHITEW6432 ? 'Sysnative' : 'System32'
+    const command = win32.join(process.env.SystemRoot || 'C:\\Windows', systemDir, 'wsl.exe')
+    return { command, args: ['--distribution', wsl.distribution, '--exec', wsl.node, entrypoint, image, '--stdio', ...extra] }
   }
   if (platform !== 'linux' || !isAbsolute(entrypoint ?? '')) throw refused('provider-unavailable', 'Computers require Linux or a configured Windows WSL bridge.')
   return { entrypoint, args: [image, ...(extra.length ? ['--ipc', ...extra] : [])] }
