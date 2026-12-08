@@ -1,6 +1,17 @@
 // Generated from src/shared/release-notes.json and ../CHANGELOG.md by `npm run build` (scripts/build-client.mjs). Do not edit by hand.
 export const RELEASE_NOTES = [
   {
+    "version": "0.4.8",
+    "date": "2026-12-08",
+    "notes": {
+      "en": {
+        "items": [
+          "Long-lived handoff acknowledgement: skip context rotation when a turn is only the bare handoff acknowledgement, so a large fixed prompt does not keep opening empty parts."
+        ]
+      }
+    }
+  },
+  {
     "version": "0.4.7",
     "date": "2026-12-04",
     "notes": {

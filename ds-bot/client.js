@@ -92393,6 +92393,17 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
 // src/shared/release-notes-generated.js
 var RELEASE_NOTES = [
   {
+    "version": "0.4.8",
+    "date": "2026-12-08",
+    "notes": {
+      "en": {
+        "items": [
+          "Long-lived handoff acknowledgement: skip context rotation when a turn is only the bare handoff acknowledgement, so a large fixed prompt does not keep opening empty parts."
+        ]
+      }
+    }
+  },
+  {
     "version": "0.4.7",
     "date": "2026-12-04",
     "notes": {

@@ -5,6 +5,13 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 ## [Unreleased]
 
 
+## [0.4.8] - 2026-12-08
+
+### Fixed
+
+- **Long-lived handoff acknowledgement**: skip context rotation when a turn is only the bare handoff acknowledgement, so a large fixed prompt does not keep opening empty parts.
+
+
 ## [0.4.7] - 2026-12-04
 
 ### Added
