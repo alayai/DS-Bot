@@ -2798,6 +2798,29 @@ export function install(rt) {
     && !isContextOnlySource(source)
     && (WAKING_KINDS.has(source.kind) || source.kind === SOURCE_KIND)
   const isSilentRelay = message => isSilentSource(message?.source)
+  const isBareHandoff = source => source?.kind === SOURCE_KIND && source.handoff === true && source.resume !== true
+
+  // A large fixed prompt cannot shrink by rotating an otherwise empty part.
+  // Read only this turn; a real reply can contain the same text as the acknowledgement.
+  function acknowledgedOnly(session, end) {
+    if (end?.data?.reason?.kind !== 'completed') return false
+    let ack = false
+    let handoff = false
+    for (let seq = end.seq - 1; seq >= 0; seq--) {
+      const event = session.eventAt(seq)
+      if (!event || event.type === 'turn/end') return false
+      if (event.type === 'turn/start') return ack && handoff && event.data.turn === end.data.turn
+      if (event.type === 'assistant/message') {
+        const blocks = event.data.message?.content
+        if (ack || event.data.step !== 1 || blocks?.length !== 1 || blocks[0]?.type !== 'text' || blocks[0].text !== HANDOFF_ACK) return false
+        ack = true
+      } else if (event.type === 'user/message' && isWakingSource(event.data.source)) {
+        if (!isBareHandoff(event.data.source)) return false
+        handoff = true
+      } else if (event.type === 'tool/result' || (event.type === 'step/start' && event.data.step !== 1)) return false
+    }
+    return false
+  }
   const isAgentIdle = agent => agent.status === 'idle' && rt.live?.get(agent.id)?.turn === undefined
 
   // Collects per-message transfer identities already pending in the target inbox,
@@ -4572,6 +4595,9 @@ export function install(rt) {
         return switchBeforeStep(agent, payload, { toolHistoryRepair: true, hard: true })
       }
     }
+    if (payload.step === 1 && rt.live?.get(agent.id)?.carried !== true
+      && payload.messages?.some(message => isBareHandoff(message.source))
+      && payload.messages.every(message => isBareHandoff(message.source) || isContextOnlySource(message.source))) return next()
     const lines = await contextLines(agent.session, { route: payload.modelSelection }).catch(() => undefined)
     let tokens = tokensOf(agent.session)
     if (fresh === undefined && tokens !== undefined && tokens > 0) lowerPartBase(agent.id, tokens)
@@ -4990,7 +5016,8 @@ export function install(rt) {
   // past it.
   async function checkContext(agent) {
     if (switches.has(agent.id) || freshParts.has(agent.id) || checking.has(agent.id) || readOnly()) return
-    if (lastTurnEnd(agent)?.data?.reason?.kind === 'error') return
+    const end = lastTurnEnd(agent)
+    if (end?.data?.reason?.kind === 'error' || acknowledgedOnly(agent.session, end)) return
     if (localPart(agent.session)) return checkLocal(agent)
     // Twice in a row stopped by the route's window (nothing written, or a short answer
     // far below any real output limit): the request is over the window the route really
@@ -5226,7 +5253,7 @@ export function install(rt) {
     const messages = options.messages ?? []
     const since = messages.findLastIndex(message => message.role === 'assistant' || message.role === 'tool') + 1
     const opened = messages.slice(since).filter(message => message.role === 'user' && isWakingSource(message.source))
-    const bare = opened.length > 0 && opened.every(message => message.source.kind === SOURCE_KIND && message.source.handoff === true && message.source.resume !== true)
+    const bare = opened.length > 0 && opened.every(message => isBareHandoff(message.source))
     if (!bare) return next()
     return (async function* acknowledge() {
       yield { type: 'block-start', index: 0, blockType: 'text' }

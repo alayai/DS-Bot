@@ -227,18 +227,38 @@ async function bootRealDshBot(t, {
     if (localCodex) rmSync(workspace, { recursive: true, force: true, maxRetries: 5 })
   })
 
-  const runTurn = async (text, targetAgent = agent) => {
+  const runTurn = async (text, targetAgent = agent, source = { kind: 'user' }) => {
     const done = new Promise((resolve) => {
       const off = root.on('agent/status', ({ agent: a, status }) => {
         if (a.id === targetAgent.id && status === 'idle') { off(); resolve() }
       })
     })
-    targetAgent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+    targetAgent.followup(createUserMessage({ content: [{ type: 'text', text }], source }))
     await done
   }
 
   return { root, rt, agent, agents, calls, archived, runTurn, home, workspace }
 }
+
+test('a handoff acknowledgement stays idle above the check line until real work resumes', async (t) => {
+  const { agent, calls, runTurn, rt } = await bootRealDshBot(t, {
+    checkRatio: 0.05,
+    withPruner: false,
+    onTurn: () => ({ text: HANDOFF_ACK, usage: { inputTokens: 10_000, outputTokens: 10 } }),
+    onSteward: () => ({ text: JSON.stringify({ action: 'compact', reason: 'continue' }) }),
+  })
+  const handoff = { kind: SOURCE_KIND, form: 'relay', role: 'handoff', handoff: true }
+  await runTurn('Context to carry forward. '.repeat(2_000), agent, handoff)
+  await new Promise(resolve => setImmediate(resolve))
+  const replies = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message')
+  assert.equal(replies.at(-1)?.data.message.content[0]?.text, HANDOFF_ACK)
+  assert.deepEqual(calls.map(call => call.kind), [])
+  assert.equal(rt.chatOf('m1'), 'm1')
+
+  await runTurn('Continue the pending task.', agent, { ...handoff, resume: true })
+  assert.ok(await waitFor(() => calls.some(call => call.kind === 'steward')))
+  assert.equal(calls.filter(call => call.kind === 'turn').length, 1)
+})
 
 test('Codex update_bot saves a handoff note after interrupting its own suspended turn', { timeout: 15_000 }, async (t) => {
   const { rt, runTurn, home, workspace, agents, archived } = await bootRealDshBot(t, { localCodex: true, withPruner: false })
